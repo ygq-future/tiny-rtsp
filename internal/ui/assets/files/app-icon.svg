@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Minimalist obsidian squircle base matching tiny-cut -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#09090b"/>
+  <rect x="11" y="11" width="234" height="234" rx="53" fill="none" stroke="#27272a" stroke-width="6"/>
+
+  <!-- Precision camera viewfinder corner brackets -->
+  <path d="M56 90 V70 A14 14 0 0 1 70 56 H92" fill="none" stroke="#fafafa" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M56 166 V186 A14 14 0 0 0 70 200 H92" fill="none" stroke="#fafafa" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M200 166 V186 A14 14 0 0 1 186 200 H164" fill="none" stroke="#d4d4d8" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- REC indicator dot in upper-right corner -->
+  <circle cx="186" cy="70" r="16" fill="#ef4444"/>
+
+  <!-- Layered monochrome lens ring and aperture core -->
+  <circle cx="128" cy="128" r="40" fill="none" stroke="#fafafa" stroke-width="11"/>
+  <circle cx="128" cy="128" r="15" fill="#fafafa"/>
+</svg>
