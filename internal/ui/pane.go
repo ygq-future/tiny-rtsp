@@ -37,7 +37,7 @@ func computeContainRect(boxW, boxH float32, srcW, srcH int) (x, y, w, h float32)
 	return x, y, w, h
 }
 
-// scaledTimestampFontSize scales the configured OSD font size (18/24/32) to the live
+// scaledTimestampFontSize scales the configured OSD font size (14/18/24/32) to the live
 // preview display height so on-screen preview matches recorded burn-in proportions.
 func scaledTimestampFontSize(cfgSize int, videoDisplayH float32, srcH int) float32 {
 	base := float32(cfgSize)

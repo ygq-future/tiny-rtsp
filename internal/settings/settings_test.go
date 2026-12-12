@@ -61,6 +61,18 @@ func TestLoadSaveRoundtripAndNormalize(t *testing.T) {
 	}
 }
 
+func TestNormalizeKeepsTimestampFontLevels(t *testing.T) {
+	dir := t.TempDir()
+	for _, size := range TimestampFontSizes {
+		cfg := Default(dir)
+		cfg.TimestampFontSize = size
+		cfg.Normalize(dir)
+		if cfg.TimestampFontSize != size {
+			t.Fatalf("font size %d normalized to %d", cfg.TimestampFontSize, size)
+		}
+	}
+}
+
 func TestValidateStreamPreset(t *testing.T) {
 	streams := []StreamPreset{
 		{ID: "s1", Name: "Front Gate", URL: "rtsp://192.168.1.10:554/live"},

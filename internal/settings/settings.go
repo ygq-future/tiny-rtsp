@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -44,6 +45,9 @@ const (
 	TimestampBurnIn  TimestampMode = "burnin"
 	TimestampCopySRT TimestampMode = "copy_srt"
 )
+
+// TimestampFontSizes lists the supported burn-in OSD font sizes, ascending.
+var TimestampFontSizes = []int{14, 18, 24, 32}
 
 type TimestampPosition string
 
@@ -211,9 +215,7 @@ func (s *Settings) Normalize(defaultOutputDir string) {
 	default:
 		s.TimestampPosition = PosBottomLeft
 	}
-	switch s.TimestampFontSize {
-	case 18, 24, 32:
-	default:
+	if !slices.Contains(TimestampFontSizes, s.TimestampFontSize) {
 		s.TimestampFontSize = 24
 	}
 	switch s.Encoder {

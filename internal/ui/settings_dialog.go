@@ -89,11 +89,14 @@ func renderSettingsDialog(st *AppState) {
 			})
 
 			renderSettingRow(func() string { return st.T(i18n.KeyTimestampSize) }, func() {
-				components.RadioGroup(st.TimestampFontSize, []components.RadioOption[int]{
-					{Value: 18, Label: func() string { return "18px" }},
-					{Value: 24, Label: func() string { return "24px" }},
-					{Value: 32, Label: func() string { return "32px" }},
-				}, func() string { return st.T(i18n.KeyTimestampSize) }, func(int) {
+				fontOptions := make([]components.RadioOption[int], len(settings.TimestampFontSizes))
+				for i, size := range settings.TimestampFontSizes {
+					fontOptions[i] = components.RadioOption[int]{
+						Value: size,
+						Label: func() string { return fmt.Sprintf("%dpx", size) },
+					}
+				}
+				components.RadioGroup(st.TimestampFontSize, fontOptions, func() string { return st.T(i18n.KeyTimestampSize) }, func(int) {
 					st.PersistSettings()
 				})
 			})
