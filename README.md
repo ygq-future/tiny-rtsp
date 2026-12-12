@@ -1,74 +1,218 @@
+<div align="center">
+
+<img src="assets/icons/icon-256.png" width="104" alt="TinyRTSP application icon">
+
 # TinyRTSP
 
-**Ultra-low-memory RTSP live stream viewer and 24×7 background timestamp recorder.**
+**An ultra-low-memory Windows RTSP live viewer and 24×7 timestamped recorder.**
 
-Built with pure Go (`CGO_ENABLED=0`, `-tags mygo_nowebview`) using the [MyGo 1.0](https://github.com/egoist/mygo) retained GPU UI engine and FFmpeg, styled in the minimalist black-and-white monochrome design language of [ygq-future/tiny-cut](https://github.com/ygq-future/tiny-cut).
+One RTSP pull, three consumers, zero re-encoding on ingest — built in pure Go on the
+[MyGo 1.0](https://github.com/egoist/mygo) retained GPU UI engine with a minimalist
+monochrome interface.
 
----
+[![Release](https://img.shields.io/github/v/release/ygq-future/tiny-rtsp?sort=semver&label=release&color=111)](https://github.com/ygq-future/tiny-rtsp/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/ygq-future/tiny-rtsp/total?label=downloads&color=111)](https://github.com/ygq-future/tiny-rtsp/releases)
+[![License](https://img.shields.io/github/license/ygq-future/tiny-rtsp?label=license&color=111)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-111)](#system-requirements)
+[![Go](https://img.shields.io/github/go-mod/go-version/ygq-future/tiny-rtsp?label=go&color=111)](#tech-stack)
+[![CI](https://github.com/ygq-future/tiny-rtsp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ygq-future/tiny-rtsp/actions/workflows/ci.yml)
+[![UI Engine](https://img.shields.io/badge/UI-MyGo%201.0-111?link=https%3A%2F%2Fgithub.com%2Fegoist%2Fmygo)](https://github.com/egoist/mygo)
 
-## Features
-
-- **Single-Connection Fan-Out Architecture** — Pulls the RTSP feed once (zero video re-encoding on ingest) into a Go 188-byte MPEG-TS hub (`TSHub`) with PAT/PMT caching and bounded non-blocking subscriber queues (<300 KB per subscriber).
-- **Ultra-Low Memory Footprint** —
-  - Triple-buffer zero-allocation `FrameMailbox` handing YUV420P (`I420`) frames straight to MyGo 1.0's GPU `Bitmap.UpdateYUV` shader conversion (1.5 bytes/pixel instead of 4 bytes/pixel RGBA).
-  - Automatic background shedding: closing a stream view (or minimizing to the system tray) tears down the preview video/audio decoders and returns buffer memory to the OS while recording keeps running uninterrupted; reconnecting that stream reattaches its still-running recording.
-  - Tuned Go GC (`debug.SetGCPercent(50)`) and 64 MiB soft heap cap (`debug.SetMemoryLimit(64 << 20)`), plus bounded 2 MiB rotating logs.
-- **Timestamped Recording Modes** —
-  - **Burn-in OSD (Default)**: Burns live wall-clock timestamps (`drawtext` `%{localtime}`) into video frames with auto-detected hardware encoders (`h264_nvenc`, `h264_qsv`, `h264_amf`, `h264_videotoolbox`, `h264_vaapi`) or low-memory `libx264` (`-preset ultrafast -tune zerolatency`).
-  - **Zero-Transcode Copy + SRT**: Remuxes `-c:v copy` directly to disk with a synchronized companion `.srt` wall-clock subtitle track.
-- **Crash-Safe Containers & Segmentation** — Fragmented MP4 (`+frag_keyframe+empty_moov+default_base_moof`) or Matroska (`MKV`) with optional clock-aligned segment rotation (`15m` / `30m` / `60m`) and optional retention cap auto-pruning.
-- **Startup Crash Recovery** — Video streams continuously into a crash-safe staging file, so every flushed second survives a crash, power loss or forced kill. On the next launch the leftover staging files are remuxed into playable MP4 (or kept as MKV when FFmpeg cannot remux) and reported with a notification instead of staying invisible.
-- **24×7 Resiliency** — 15-second liveness watchdog with bounded exponential backoff reconnect (`1s → 2s → 5s → 10s → 15s`) and graceful stdin flush on stop/quit.
-- **Minimalist Monochrome UI & Tray Daemon** — `tiny-cut`-style zinc Dark / Light / System themes with smooth 150ms animations (sliding radio pills, animated switches, animated modals, keyboard shortcut tooltips), bilingual `简体中文` / `English`, saved RTSP presets (with credential masking), recent recordings list, native Windows GUI binary (`-H=windowsgui` with no `cmd` window), embedded `.ico`/`.syso` app icon, and single-instance protection.
+</div>
 
 ---
 
-## Keyboard Shortcuts
+## Table of contents
+
+- [Overview](#overview)
+- [Highlights](#highlights)
+- [Architecture](#architecture)
+- [Download & install](#download--install)
+- [Usage](#usage)
+- [Tech stack](#tech-stack)
+- [Build from source](#build-from-source)
+- [Quality gates](#quality-gates)
+- [Project layout](#project-layout)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
+
+---
+
+## Overview
+
+TinyRTSP connects to RTSP cameras or NVRs, previews up to four streams in a drag-and-drop
+1 / 2 / 4 grid, and records them around the clock with a wall-clock timestamp burned into
+the picture or written as a synchronised subtitle track.
+
+The design goal is constant memory under sustained load: the RTSP feed is pulled **once**
+per stream, fanned out inside a bounded MPEG-TS hub, and preview frames are handed to the
+GPU as YUV420P (`I420`) — no RGBA conversion and no frame copies on the ingest path. Closing
+the window to the tray or minimising it sheds the preview decoders while recording keeps
+running, so a 24×7 session does the work of a recorder, not of a player.
+
+> **Portable and standard modes.** Standard mode keeps `settings.json`, `logs/` and
+> `recordings/` under `%APPDATA%\tiny-rtsp`. Drop an empty file named `portable` next to
+> `TinyRTSP.exe` (the portable package already contains it) to keep everything inside
+> `<exe-dir>\data\` instead.
+
+## Highlights
+
+| Capability | Behaviour |
+| --- | --- |
+| **Single-connection fan-out** | Each stream opens exactly one RTSP pull feeding preview, audio monitor and recorder through bounded non-blocking subscriber queues (< 300 KB per subscriber) with PAT/PMT caching. |
+| **Zero-copy preview path** | Decoded Y4M frames are written into a triple-buffer `FrameMailbox` and uploaded as `I420` by the MyGo GPU shader — 1.5 bytes per pixel instead of 4. |
+| **Background shedding** | Hiding or minimising the window silences audio immediately and tears down preview decoders (plus idle ingests) after a grace window; active recordings continue uninterrupted. |
+| **Recording outlives the view** | Closing a pane during a manual recording moves the session to a headless set; the ingest and recorder stay alive, and reopening the stream reattaches the same session instead of opening a second pull. |
+| **Two timestamp modes** | **Burn-in OSD** draws live `%{localtime}` text with an auto-detected hardware encoder (`h264_nvenc`, `h264_qsv`, `h264_amf`, `h264_videotoolbox`, `h264_vaapi`) or low-memory `libx264 -preset ultrafast -tune zerolatency`. **Copy + SRT** remuxes the stream untouched (`-c:v copy`) and writes a synchronised `.srt` wall-clock track. |
+| **Crash-safe containers** | Fragmented MP4 (`+frag_keyframe+empty_moov+default_base_moof`) or Matroska, with optional clock-aligned segment rotation (15 / 30 / 60 min) and an optional retention cap that prunes the oldest files. |
+| **Startup crash recovery** | Video streams continuously into a staging file, so every flushed second survives a crash, power loss or forced kill. The next launch remuxes leftovers into playable faststart MP4 (or keeps MKV when FFmpeg cannot remux) and reports the salvaged count. |
+| **24×7 resiliency** | A 15-second liveness watchdog reconnects with bounded exponential backoff (`1s → 2s → 5s → 10s → 15s`) and flushes gracefully on stop or quit. |
+| **Tuned footprint** | `debug.SetGCPercent(50)`, a 64 MiB soft heap cap, and a bounded 2 MiB rotating log keep steady-state RSS low. |
+| **Monochrome UI & tray daemon** | Zinc dark / light / system themes, 150 ms motion, bilingual `简体中文` / `English`, saved RTSP presets with credential masking, recent recordings, native `windowsgui` binary with a custom titlebar, embedded `.ico` app icon and single-instance protection. |
+
+## Architecture
+
+Each stream owns one session: `ingest → TSHub → {preview, audio, recorder}`. Nothing
+downstream can block the network pull, and no consumer ever opens a second RTSP connection.
+
+```mermaid
+flowchart LR
+  cam["RTSP camera / NVR<br/>H.264 · H.265 · audio"] --> ingest["Ingest<br/>single pull + 15s watchdog"]
+  ingest --> hub["TSHub<br/>188-byte MPEG-TS fan-out<br/>PAT/PMT cache"]
+  hub --> preview["Preview decoder<br/>Y4M"]
+  preview --> mailbox["FrameMailbox<br/>I420 triple buffer"]
+  mailbox --> gpu["MyGo GPU<br/>Bitmap.UpdateYUV"]
+  hub --> audio["Audio monitor"]
+  hub --> recorder["Recorder<br/>FFmpeg"]
+  recorder --> disk["faststart MP4 / MKV<br/>burn-in OSD or .srt"]
+  hub -.->|"bounded queue · drop, never block"| preview
+  hub -.->|"bounded queue · drop, never block"| audio
+  hub -.->|"bounded queue"| recorder
+```
+
+Deeper detail — module boundaries, the core file map and the enforced invariants — lives in
+[docs/architecture.md](docs/architecture.md).
+
+## Download & install
+
+Every release is a **Windows x64** self-contained executable; Go is compiled with
+`CGO_ENABLED=0`, so there is no runtime to install and no C toolchain needed.
+
+| Artifact | Purpose |
+| --- | --- |
+| [`TinyRTSP-v1.0.0-windows-amd64.exe`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-windows-amd64.exe) | Standalone binary. Data lives in `%APPDATA%\tiny-rtsp`. |
+| [`TinyRTSP-v1.0.0-windows-amd64-portable.zip`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-windows-amd64-portable.zip) | The same binary plus the `portable` marker, so data stays beside the executable. |
+| [`SHA256SUMS.txt`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/SHA256SUMS.txt) | Checksums for both artifacts. |
+
+Verify a download before running it:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\TinyRTSP-v1.0.0-windows-amd64.exe
+# compare against the matching line in SHA256SUMS.txt
+```
+
+**FFmpeg is required.** Place `ffmpeg.exe` (and optionally `ffprobe.exe`) in one of these,
+in order of precedence:
+
+1. `PATH`
+2. `<exe-dir>\bin\`
+3. `<appdata>\bin\`
+
+## Usage
+
+1. Launch `TinyRTSP.exe` — no console window appears.
+2. Add an RTSP URL (`rtsp://<user>:<password>@<host>:554/stream`) to the sidebar and connect.
+   Streams can also be dragged onto the stage to auto-arrange a 1 / 2 / 4 grid.
+3. Press `R` (or the `REC` control) to start a timestamped recording. Recording settings —
+   mode, container, segment length and retention cap — live in the settings dialog.
+4. Closing the window keeps the process alive in the system tray so recordings continue;
+   quit from the tray menu to stop everything.
 
 | Shortcut | Action |
 | --- | --- |
-| `Space` | Pause / Resume live preview (recording unaffected) |
-| `R` | Start / Stop recording (`REC`) |
-| `M` | Mute / Unmute live audio monitor |
-| `S` | Save full-resolution PNG snapshot |
-| `Ctrl+B` / `Cmd+B` | Toggle sidebar |
-| `Ctrl+,` / `Cmd+,` | Open settings dialog |
+| `Space` | Pause / resume live preview (recording unaffected) |
+| `R` | Start / stop recording (`REC`) |
+| `M` | Mute / unmute the audio monitor |
+| `S` | Save a full-resolution PNG snapshot |
+| `Ctrl+B` / `Cmd+B` | Toggle the sidebar |
+| `Ctrl+,` / `Cmd+,` | Open settings |
 
----
+Recordings are organised as `<stream>\<YYYY-MM-DD>\` and can be opened from the sidebar's
+recent-recordings list. Credentials are masked everywhere they are displayed.
 
-## Requirements
+## Tech stack
 
-- **FFmpeg** (`ffmpeg` and optionally `ffprobe`) available in `PATH`, `<exe-dir>/bin/`, or `<appdata>/bin/`.
-- **Go 1.27.3+** to build from source (`CGO_ENABLED=0`, no C compiler needed).
+| Layer | Choice |
+| --- | --- |
+| Language | Go 1.27.3, `CGO_ENABLED=0`, `-tags mygo_nowebview` |
+| UI engine | [MyGo 1.0](https://github.com/egoist/mygo) retained-mode GPU UI (`v1.0.0-beta.11`) |
+| Media | External `ffmpeg` / `ffprobe` (hardware encoders auto-probed) |
+| Localisation | Strongly-typed `zh-CN` / `en-US` catalogs (`internal/i18n`) |
+| Design tokens | Single monochrome token source (`internal/ui/theme`) |
+| Build & packaging | Pure-Go runner `scripts/ctl` (`build`, `test`, `quality`, `pack`, `icons`) |
+| CI / release | GitHub Actions on `windows-latest` |
 
----
+## Build from source
 
-## Build & Test
-
-```bash
-# Restore locked dependencies
-go mod download
-
-# Build the native Windows GUI binary into out/bin/ (VERSION injected via -ldflags)
-go run ./scripts/ctl build
-
-# Run unit, UI, and real FFmpeg integration tests (coverage -> out/coverage/)
-go run ./scripts/ctl test
-
-# Regenerate monochrome PNG, ICO, embedded UI assets, and Windows .syso icon resources
-go run ./scripts/ctl icons
-
-# Package standalone exe + portable zip + SHA256SUMS into out/dist/
-go run ./scripts/ctl pack
-
-# Unified Quality Gate: format, mod, vet, gopls, golangci-lint, tests, build, version parity
-go run ./scripts/ctl quality
-```
-
-Quality tooling is pinned to `gopls v0.23.0` and `golangci-lint v2.15.0` (see [docs/quality.md](docs/quality.md)). Enable local hooks after cloning:
+Requires Go 1.27.3+ (no C compiler).
 
 ```bash
-git config core.hooksPath .githooks   # pre-commit: full quality gate; commit-msg: Conventional Commits
+go mod download                                   # restore locked dependencies
+go run ./scripts/ctl build                        # out/bin/TinyRTSP.exe (VERSION injected)
+go run ./scripts/ctl test                         # tests + coverage -> out/coverage/
+go run ./scripts/ctl icons                        # regenerate PNG/ICO/SVG + Windows .syso resources
+go run ./scripts/ctl pack                         # standalone exe + portable zip + SHA256SUMS -> out/dist/
+go run ./scripts/ctl quality                      # unified gate: format, mod, vet, lsp, lint, test, build, version
 ```
 
-> **Portable Mode**: Place an empty `portable` file next to the `TinyRTSP.exe` executable to store `settings.json`, `logs/`, and `recordings/` inside `<exe-dir>/data/`.
+Enable the local hooks after cloning:
+
+```bash
+git config core.hooksPath .githooks   # pre-commit: full quality gate · commit-msg: Conventional Commits
+```
+
+## Quality gates
+
+The single quality gate is the contract for every change, and CI runs the same stages on
+`windows-latest` for both pull requests and release tags:
+
+| Stage | Enforcement |
+| --- | --- |
+| `format` | `gofmt` clean |
+| `mod` | `go.mod` / `go.sum` tidy and consistent |
+| `vet` | `go vet` |
+| `lsp` | `gopls v0.23.0` diagnostics |
+| `lint` | `golangci-lint v2.15.0` |
+| `test` | unit, UI and real-FFmpeg integration tests with coverage |
+| `build` | native Windows GUI build (`windowsgui`) |
+| `version` | `VERSION`, `RELEASE_TAG` and binary `--version` parity |
+
+See [docs/quality.md](docs/quality.md) for the coverage matrix and debt policy.
+
+## Project layout
+
+```text
+tiny-rtsp/
+├── cmd/tiny-rtsp/     # entrypoint: runtime tuning, --version, app bootstrap
+├── internal/
+│   ├── app/           # identity, single-instance lock, paths, tray, explorer integration
+│   ├── applog/        # bounded rotating log writer
+│   ├── i18n/          # zh-CN / en-US catalogs
+│   ├── media/         # FFmpeg discovery, ingest, TS hub, preview, audio, recorder, recovery
+│   ├── settings/      # settings.json, presets, credential masking
+│   └── ui/            # shell, stage, panes, sidebar, dialogs, components, theme, assets
+├── scripts/ctl/       # pure-Go build / test / quality / packaging runner
+├── docs/              # architecture, quality, ADR and task notes
+├── out/               # [gitignored] bin/, coverage/, dist/
+└── VERSION            # canonical version SSOT
+```
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright © 2026 ygq-future.
+
+## Acknowledgements
+
+- [MyGo](https://github.com/egoist/mygo) — pure-Go retained GPU UI engine.
+- [FFmpeg](https://ffmpeg.org/) — ingest, encoding, remuxing and OSD rendering.
+- [tiny-cut](https://github.com/ygq-future/tiny-cut) — the minimalist monochrome design language this interface follows.
