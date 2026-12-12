@@ -43,10 +43,29 @@ jobs:
         shell: pwsh
         run: go run ./scripts/ctl quality --stage test
 
-  build-and-publish:
-    name: Build & Publish
+  build:
+    name: Package ${{ matrix.goos }}-${{ matrix.goarch }}
     needs: lint-and-test
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: windows-latest
+            goos: windows
+            goarch: amd64
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: arm64
+          - runner: macos-latest
+            goos: darwin
+            goarch: arm64
+          - runner: macos-latest
+            goos: darwin
+            goarch: amd64
     steps:
       - uses: actions/checkout@v4
 
@@ -56,16 +75,47 @@ jobs:
           cache: true
 
       - name: Build & Verify Tag Matches Canonical Version
-        shell: pwsh
+        shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           go run ./scripts/ctl quality --stage build
           go run ./scripts/ctl quality --stage version
 
-      - name: Package Windows Release Artifacts into out/dist
-        shell: pwsh
+      - name: Package Release Artifacts into out/dist
+        shell: bash
+        env:
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: go run ./scripts/ctl pack
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: out/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: out/dist
+          merge-multiple: true
+
+      - name: Rebuild Aggregated SHA256SUMS
+        shell: bash
+        run: |
+          cd out/dist
+          rm -f SHA256SUMS.txt
+          sha256sum TinyRTSP-* > SHA256SUMS.txt
+          ls -l
 
       - name: Create GitHub Release
         shell: bash

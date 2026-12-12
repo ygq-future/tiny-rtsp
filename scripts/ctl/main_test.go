@@ -1,7 +1,10 @@
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,5 +141,53 @@ func TestBuildLDFlagsAndPortableZip(t *testing.T) {
 	}
 	if !names["TinyRTSP.exe"] || !names["portable"] {
 		t.Fatalf("expected TinyRTSP.exe and portable marker inside zip, got %v", names)
+	}
+}
+
+func TestWritePOSIXArchivePreservesExecutableMode(t *testing.T) {
+	tmp := t.TempDir()
+	binPath := filepath.Join(tmp, "TinyRTSP")
+	payload := []byte("elf-bytes")
+	if err := os.WriteFile(binPath, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	archivePath := filepath.Join(tmp, "TinyRTSP-v1.0.0-linux-amd64.tar.gz")
+	if err := writePOSIXArchive(archivePath, binPath); err != nil {
+		t.Fatalf("writePOSIXArchive: %v", err)
+	}
+
+	f, err := os.Open(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gz.Close() }()
+
+	tr := tar.NewReader(gz)
+	hdr, err := tr.Next()
+	if err != nil {
+		t.Fatalf("read tar entry: %v", err)
+	}
+	if hdr.Name != "TinyRTSP" {
+		t.Fatalf("entry name = %q, want TinyRTSP", hdr.Name)
+	}
+	if hdr.Mode != 0o755 {
+		t.Fatalf("entry mode = %#o, want 0755", hdr.Mode)
+	}
+	got, err := io.ReadAll(tr)
+	if err != nil {
+		t.Fatalf("read entry body: %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("entry body = %q, want %q", got, payload)
+	}
+	if _, err := tr.Next(); err != io.EOF {
+		t.Fatalf("expected a single archive entry, got err=%v", err)
 	}
 }

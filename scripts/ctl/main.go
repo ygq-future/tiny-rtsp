@@ -1,8 +1,10 @@
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -475,38 +477,61 @@ func cmdPack(root string) error {
 	}
 	goos, goarch := targetOSArch()
 	distDir := filepath.Join(root, "out", "dist")
+	// Releases upload every file in out/dist, so start from a clean directory.
+	if err := os.RemoveAll(distDir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(distDir, 0o755); err != nil {
 		return err
-	}
-
-	ext := ""
-	if goos == "windows" {
-		ext = ".exe"
-	}
-
-	standaloneName := fmt.Sprintf("%s-v%s-%s-%s%s", binaryName, ver, goos, goarch, ext)
-	standalonePath := filepath.Join(distDir, standaloneName)
-	if err := buildBinaryFor(root, ver, goos, goarch, "standard", standalonePath, false); err != nil {
-		return err
-	}
-	if goos == runtime.GOOS && goarch == runtime.GOARCH {
-		if err := os.MkdirAll(filepath.Dir(binaryPath(root)), 0o755); err != nil {
-			return err
-		}
-		if err := copyFile(standalonePath, binaryPath(root)); err != nil {
-			return err
-		}
 	}
 
 	binDir := filepath.Join(root, "out", "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return err
 	}
-	stagingDir, err := os.MkdirTemp(binDir, ".portable-*")
+	stagingDir, err := os.MkdirTemp(binDir, ".pack-*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(stagingDir) }()
+
+	sumsPath := filepath.Join(distDir, "SHA256SUMS.txt")
+
+	// POSIX targets ship a single tar.gz built from a staging copy, so the
+	// executable bit survives the download and no raw binary lands in dist.
+	if goos != "windows" {
+		binOut := filepath.Join(stagingDir, binaryName)
+		if err := buildBinaryFor(root, ver, goos, goarch, "standard", binOut, false); err != nil {
+			return err
+		}
+		if goos == runtime.GOOS && goarch == runtime.GOARCH {
+			if err := copyFile(binOut, binaryPath(root)); err != nil {
+				return err
+			}
+		}
+		archiveName := fmt.Sprintf("%s-v%s-%s-%s.tar.gz", binaryName, ver, goos, goarch)
+		archivePath := filepath.Join(distDir, archiveName)
+		if err := writePOSIXArchive(archivePath, binOut); err != nil {
+			return err
+		}
+		if err := writeSHA256Sums(sumsPath, archivePath); err != nil {
+			return err
+		}
+		fmt.Printf("Packaged %s\nPackaged %s\n", archivePath, sumsPath)
+		return nil
+	}
+
+	ext := ".exe"
+	standaloneName := fmt.Sprintf("%s-v%s-%s-%s%s", binaryName, ver, goos, goarch, ext)
+	standalonePath := filepath.Join(distDir, standaloneName)
+	if err := buildBinaryFor(root, ver, goos, goarch, "standard", standalonePath, false); err != nil {
+		return err
+	}
+	if goos == runtime.GOOS && goarch == runtime.GOARCH {
+		if err := copyFile(standalonePath, binaryPath(root)); err != nil {
+			return err
+		}
+	}
 
 	portableBinPath := filepath.Join(stagingDir, binaryName+ext)
 	if err := buildBinaryFor(root, ver, goos, goarch, "portable", portableBinPath, false); err != nil {
@@ -519,13 +544,57 @@ func cmdPack(root string) error {
 		return err
 	}
 
-	sumsPath := filepath.Join(distDir, "SHA256SUMS.txt")
 	if err := writeSHA256Sums(sumsPath, standalonePath, portablePath); err != nil {
 		return err
 	}
 
 	fmt.Printf("Packaged %s\nPackaged %s\nPackaged %s\n", standalonePath, portablePath, sumsPath)
 	return nil
+}
+
+// writePOSIXArchive stores the built executable as ./TinyRTSP inside a tar.gz,
+// keeping mode 0755 so the extracted file is directly runnable.
+func writePOSIXArchive(archivePath, srcBinPath string) error {
+	src, err := os.Open(srcBinPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+
+	out, err := os.Create(archivePath)
+	if err != nil {
+		return err
+	}
+	gz := gzip.NewWriter(out)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:    binaryName,
+		Mode:    0o755,
+		Size:    info.Size(),
+		ModTime: info.ModTime(),
+		Format:  tar.FormatPAX,
+	}); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if _, err := io.Copy(tw, src); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := gz.Close(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func writeSHA256Sums(destPath string, files ...string) error {
