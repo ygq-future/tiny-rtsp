@@ -629,3 +629,143 @@ func TestPreviewMagnifierAndPaneCloseGuard(t *testing.T) {
 		t.Fatalf("untracked signal reads: %v", u)
 	}
 }
+
+func TestFirstPaneFrameLocksRealAspectBeforeTelemetry(t *testing.T) {
+	cfg := settings.Default(t.TempDir())
+	cfg.Language = settings.LangEN
+	cfg.LastURL = "rtsp://192.168.1.50/live"
+
+	st := NewAppState(cfg, "1.0.0", true, AppHooks{
+		DataDir:  t.TempDir(),
+		Portable: true,
+		Window: WindowControls{
+			IsMaximized: ui.NewSignal(false),
+		},
+	})
+	tt := ui.NewTester(ShellView(st), 1080, 680)
+	defer tt.Close()
+	tt.Advance(400 * time.Millisecond)
+
+	connectTel := media.Telemetry{
+		State:         media.StateLive,
+		Connected:     true,
+		PreviewActive: true,
+		ActivePaneID:  "pane-1",
+		Panes: []media.PaneTelemetry{{
+			PaneID:        "pane-1",
+			StreamName:    "Wide",
+			State:         media.StateLive,
+			Connected:     true,
+			PreviewActive: true,
+		}},
+	}
+
+	// Connect telemetry lands before the preview decoder reports any resolution.
+	st.applyTelemetryOnMain(connectTel)
+	tt.Advance(200 * time.Millisecond)
+	if len(st.Panes.Peek()) != 1 {
+		t.Fatalf("expected one pane, got %d", len(st.Panes.Peek()))
+	}
+
+	// The first decoded frame carries 2.35:1 cinema dimensions.
+	pane := st.Panes.Peek()[0]
+	pane.applyLiveFrame(makeTestYUVImage(640, 272))
+	tt.Advance(300 * time.Millisecond)
+
+	if pane.ResW.Peek() != 640 || pane.ResH.Peek() != 272 {
+		t.Fatalf("frame dimensions not published: %dx%d", pane.ResW.Peek(), pane.ResH.Peek())
+	}
+	wantRatio := float64(640) / 272.0
+	viewport, ok := tt.Find("video-frame-viewport")
+	if !ok {
+		t.Fatalf("video-frame-viewport missing after first frame")
+	}
+	if ratio := float64(viewport.W) / float64(viewport.H); math.Abs(ratio-wantRatio) > 0.02 {
+		t.Fatalf("first frame viewport ratio = %v, want %v (rect %+v)", ratio, wantRatio, viewport)
+	}
+
+	// A zero-resolution telemetry tick must not blank the known dimensions again.
+	st.applyTelemetryOnMain(connectTel)
+	tt.Advance(200 * time.Millisecond)
+	after, ok := tt.Find("video-frame-viewport")
+	if !ok {
+		t.Fatalf("video-frame-viewport missing after zero-resolution telemetry")
+	}
+	if ratio := float64(after.W) / float64(after.H); math.Abs(ratio-wantRatio) > 0.02 {
+		t.Fatalf("viewport ratio drifted to %v after telemetry, want %v", ratio, wantRatio)
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+}
+
+func TestHeadlessRecordingKeepsRecControlsWithoutPane(t *testing.T) {
+	cfg := settings.Default(t.TempDir())
+	cfg.Language = settings.LangEN
+
+	st := NewAppState(cfg, "1.0.0", true, AppHooks{
+		DataDir:  t.TempDir(),
+		Portable: true,
+		Window: WindowControls{
+			IsMaximized: ui.NewSignal(false),
+		},
+	})
+	tt := ui.NewTester(ShellView(st), 1080, 680)
+	defer tt.Close()
+	tt.Advance(400 * time.Millisecond)
+
+	// The pane was closed while recording: only headless REC state remains.
+	st.applyTelemetryOnMain(media.Telemetry{
+		Recording:      true,
+		RecordingCount: 1,
+		RecordDuration: 2*time.Minute + 3*time.Second,
+		RecordBytes:    1024 * 1024,
+	})
+	tt.Advance(300 * time.Millisecond)
+
+	if panes := st.Panes.Get(); len(panes) != 0 {
+		t.Fatalf("headless recording must not resurrect a pane, got %d", len(panes))
+	}
+	if !st.Recording.Get() || st.RecordingCount.Get() != 1 {
+		t.Fatalf("headless REC state lost: recording=%v count=%d", st.Recording.Get(), st.RecordingCount.Get())
+	}
+	if !tt.HasText(i18n.T(settings.LangEN, i18n.KeyStopRec)) {
+		t.Fatalf("expected STOP recording control for headless recording, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("00:02:03  ·  1.0 MB") {
+		t.Fatalf("expected headless recording timer, texts=%v", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+}
+
+func TestRecoveredRecordingsToastSurvivesEarlyNotification(t *testing.T) {
+	cfg := settings.Default(t.TempDir())
+	cfg.Language = settings.LangEN
+
+	st := NewAppState(cfg, "1.0.0", true, AppHooks{
+		DataDir:  t.TempDir(),
+		Portable: true,
+		Window: WindowControls{
+			IsMaximized: ui.NewSignal(false),
+		},
+	})
+	// The recovery worker finishes before the window binds its UI context.
+	st.NotifyRecoveredRecordings([]media.RecordingFile{{
+		Name: "Cam1_2026-12-12_01-00-00.mp4",
+		Path: filepath.Join(t.TempDir(), "Cam1_2026-12-12_01-00-00.mp4"),
+	}})
+
+	tt := ui.NewTester(ShellView(st), 1080, 680)
+	defer tt.Close()
+	tt.Advance(200 * time.Millisecond)
+
+	want := "Recovered 1 interrupted recording(s)"
+	if !tt.HasText(want) {
+		t.Fatalf("expected queued recovery toast %q, texts=%v", want, tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+}

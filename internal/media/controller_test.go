@@ -531,3 +531,96 @@ func TestControllerSegmentedMP4(t *testing.T) {
 		t.Fatalf("expected faststart segmented MP4 with moov before mdat, got boxes=%v", boxes)
 	}
 }
+
+func TestControllerCloseViewKeepsRecordingUntilManualStop(t *testing.T) {
+	bins := requireFFmpeg(t)
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "rec_detached")
+	streamURL := startLocalTestStream(t, bins.FFmpeg, 30, false)
+
+	cfg := settings.Default(outDir)
+	cfg.SegmentMinutes = 0
+	cfg.TimestampEnabled = false
+	cfg.RecordAudio = false
+
+	sc := NewStreamController(bins, cfg, applog.NewLogger(nil), nil, nil)
+	defer sc.Shutdown(4 * time.Second)
+
+	paneID, err := sc.OpenSingleOrFocusPane("cam1", "Cam1", streamURL, settings.TransportTCP)
+	if err != nil {
+		t.Fatalf("OpenSingleOrFocusPane: %v", err)
+	}
+	if err := sc.StartRecordingPane(paneID); err != nil {
+		t.Fatalf("StartRecordingPane: %v", err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	telBefore := sc.SnapshotTelemetry()
+	if telBefore.RecordingCount != 1 || !telBefore.Recording {
+		t.Fatalf("expected one active recording, got count=%d recording=%v", telBefore.RecordingCount, telBefore.Recording)
+	}
+	if !sc.IsRecording() {
+		t.Fatalf("expected IsRecording true before closing the view")
+	}
+
+	// Closing the view keeps the recorder running headless.
+	sc.ClosePane(paneID)
+	time.Sleep(300 * time.Millisecond)
+	telAfter := sc.SnapshotTelemetry()
+	if len(telAfter.Panes) != 0 {
+		t.Fatalf("expected closed pane removed from view, got %d panes", len(telAfter.Panes))
+	}
+	if !telAfter.Recording || telAfter.RecordingCount != 1 {
+		t.Fatalf("recording stopped with the view: count=%d recording=%v", telAfter.RecordingCount, telAfter.Recording)
+	}
+	if !sc.IsRecording() {
+		t.Fatalf("expected IsRecording true after closing the view")
+	}
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for telAfter.RecordFile == "" && time.Now().Before(waitDeadline) {
+		time.Sleep(100 * time.Millisecond)
+		telAfter = sc.SnapshotTelemetry()
+	}
+	if telAfter.RecordFile == "" {
+		t.Fatalf("expected headless recording file path")
+	}
+	if !telAfter.Recording || telAfter.RecordingCount != 1 {
+		t.Fatalf("headless recording ended while waiting for its file: count=%d recording=%v", telAfter.RecordingCount, telAfter.Recording)
+	}
+
+	// The headless recorder keeps accumulating wall-clock time after the pane is gone.
+	time.Sleep(1200 * time.Millisecond)
+	telLater := sc.SnapshotTelemetry()
+	if !telLater.Recording || telLater.RecordingCount != 1 {
+		t.Fatalf("headless recording stopped before any manual stop: count=%d recording=%v", telLater.RecordingCount, telLater.Recording)
+	}
+	if telLater.RecordDuration <= telAfter.RecordDuration {
+		t.Fatalf("headless recording duration stalled: after=%v later=%v", telAfter.RecordDuration, telLater.RecordDuration)
+	}
+
+	// Reconnecting the same stream reattaches that session instead of opening a second pull.
+	if err := sc.Connect(streamURL, settings.TransportTCP); err != nil {
+		t.Fatalf("reconnect detached stream: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	telReattach := sc.SnapshotTelemetry()
+	if len(telReattach.Panes) != 1 || telReattach.Panes[0].PaneID != paneID {
+		t.Fatalf("expected reattached pane %q, got %+v", paneID, telReattach.Panes)
+	}
+	if !telReattach.Panes[0].Recording {
+		t.Fatalf("expected reattached pane to keep recording")
+	}
+
+	// Only the explicit stop ends the recording.
+	sc.StopRecordingAll()
+	telStopped := sc.SnapshotTelemetry()
+	if telStopped.Recording || telStopped.RecordingCount != 0 {
+		t.Fatalf("expected recording stopped manually, got count=%d recording=%v", telStopped.RecordingCount, telStopped.Recording)
+	}
+	if sc.IsRecording() {
+		t.Fatalf("expected IsRecording false after manual stop")
+	}
+
+	if files := ListRecentRecordings(StreamRecordDir(outDir, "Cam1"), 0); len(files) == 0 {
+		t.Fatalf("expected finalized recording in Cam1 directory")
+	}
+}

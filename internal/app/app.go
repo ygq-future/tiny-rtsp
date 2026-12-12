@@ -211,6 +211,21 @@ func Run() {
 	})
 	controller.SetPaneFrameNotify(state.NotifyPaneFrame)
 
+	// Salvage recording files left unfinished by a crash or forced kill. Runs off the
+	// startup path; it only touches staging files from the previous process.
+	go func() {
+		recovered := media.RecoverInterruptedRecordings(cfg.OutputDir, bins.FFmpeg)
+		for _, f := range recovered {
+			logger.Warnf("recovered interrupted recording: %s (%d bytes)", f.Path, f.Size)
+		}
+		if len(recovered) == 0 {
+			return
+		}
+		mygo.RunOnMain(func() {
+			state.NotifyRecoveredRecordings(recovered)
+		})
+	}()
+
 	mygo.App.OnSecondInstance(func(_ []string, _ string) {
 		presentWindow()
 	})

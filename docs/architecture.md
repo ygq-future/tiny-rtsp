@@ -75,5 +75,7 @@ tiny-rtsp/
 4. **Single-Connection Fan-Out**: Each connected stream opens exactly one RTSP pull feeding all its consumers (preview, audio, recorder); subscriber queues are bounded and never block ingest.
 5. **Zero-Copy Frame Path**: Preview frames stay YUV420P (`I420`) until the GPU shader; no RGBA conversion in Go.
 6. **Background Shedding with Grace Window**: Hiding/minimizing silences audio immediately and sheds preview decoders (plus idle non-recording ingests) after a 15s grace window while active recordings continue uninterrupted.
-7. **Monochrome UI Tokens & i18n SSOT**: Colors, typography, spacing, motion, and user-facing strings are centralized; feature views never hardcode them.
+7. **Recording Outlives the View**: Closing a pane (or disconnecting) during a manual recording moves its session to a headless set that keeps the single RTSP ingest and recorder alive; only an explicit stop ends it. Reopening that stream reattaches the same session instead of opening a second pull.
+8. **Staging File Is the Progress Record**: MP4 sessions write `*.recording.mkv` continuously and only a clean stop remuxes it away, so a staging file found at startup is an interrupted recording. `media/recovery.go` remuxes it into the final faststart MP4 (falling back to a playable `.mkv`) in the background at startup—new recordings use fresh timestamped names, so they never collide—and the UI reports the salvaged count; no per-second journal is needed because the media file itself carries the footage and its time range.
+9. **Monochrome UI Tokens & i18n SSOT**: Colors, typography, spacing, motion, and user-facing strings are centralized; feature views never hardcode them.
 

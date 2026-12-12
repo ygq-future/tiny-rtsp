@@ -128,6 +128,7 @@ const (
 	KeyFFmpegMissing      Key = "ffmpeg_missing"
 	KeyActiveEncoder      Key = "active_encoder"
 	KeySettingsVersion    Key = "settings_version"
+	KeyRecoveryNotice     Key = "recovery_notice"
 
 	// Tray
 	KeyTrayShowHide Key = "tray_show_hide"
@@ -246,6 +247,7 @@ var zh = map[Key]string{
 	KeyFFmpegMissing:        "未检测到",
 	KeyActiveEncoder:        "视频编码器",
 	KeySettingsVersion:      "版本",
+	KeyRecoveryNotice:       "已恢复 %d 个异常退出时未保存的录像",
 	KeyTrayShowHide:         "显示 / 隐藏主窗口",
 	KeyTrayQuit:             "彻底退出 TinyRTSP",
 }
@@ -362,6 +364,7 @@ var en = map[Key]string{
 	KeyFFmpegMissing:        "Missing",
 	KeyActiveEncoder:        "Video Encoder",
 	KeySettingsVersion:      "Version",
+	KeyRecoveryNotice:       "Recovered %d interrupted recording(s)",
 	KeyTrayShowHide:         "Show / Hide Window",
 	KeyTrayQuit:             "Quit TinyRTSP",
 }

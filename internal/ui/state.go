@@ -110,6 +110,24 @@ func newPaneState(id, streamID, name, rawURL string, trans settings.Transport) *
 	}
 }
 
+// applyLiveFrame publishes a decoded preview frame. Source dimensions are published
+// before HasFrame flips so the first rendered frame is letterboxed at its real aspect
+// instead of filling the pane until the next telemetry tick.
+func (p *PaneState) applyLiveFrame(img *ui.YUVImage) {
+	if img.Width > 0 && img.Height > 0 {
+		if p.ResW.Peek() != img.Width {
+			p.ResW.Set(img.Width)
+		}
+		if p.ResH.Peek() != img.Height {
+			p.ResH.Set(img.Height)
+		}
+	}
+	p.Bitmap.UpdateYUV(img)
+	if !p.HasFrame.Peek() {
+		p.HasFrame.Set(true)
+	}
+}
+
 // ResetZoom resets preview magnification to 1:1 centered view.
 func (p *PaneState) ResetZoom() {
 	p.Zoom.Set(1.0)
@@ -127,8 +145,12 @@ func (p *PaneState) applyTelemetry(pt media.PaneTelemetry) {
 	p.Recording.Set(pt.Recording)
 	p.RecordDuration.Set(pt.RecordDuration)
 	p.RecordBytes.Set(pt.RecordBytes)
-	p.ResW.Set(pt.ResolutionW)
-	p.ResH.Set(pt.ResolutionH)
+	// A frame already published the true dimensions; a telemetry tick taken before the
+	// preview decoder reports them again must not blank them back to a full-pane stretch.
+	if pt.ResolutionW > 0 && pt.ResolutionH > 0 {
+		p.ResW.Set(pt.ResolutionW)
+		p.ResH.Set(pt.ResolutionH)
+	}
 	p.FPS.Set(pt.FPS)
 	p.BitrateBps.Set(pt.BitrateBps)
 	p.PreviewActive.Set(pt.PreviewActive)
@@ -149,9 +171,10 @@ type AppState struct {
 	AppVersion string
 	Portable   bool
 
-	ctxMu     sync.Mutex
-	uiCtx     *ui.Context
-	clockStop chan struct{}
+	ctxMu        sync.Mutex
+	uiCtx        *ui.Context
+	pendingToast []string
+	clockStop    chan struct{}
 
 	// Legacy single-pane bitmap preserved for test/single-view mirroring.
 	Bitmap *ui.Bitmap
@@ -317,12 +340,20 @@ func (s *AppState) BindContext(c *ui.Context) {
 		s.clockStop = nil
 	}
 	s.uiCtx = c
+	pending := s.pendingToast
+	s.pendingToast = nil
 	var stop chan struct{}
 	if c != nil {
 		stop = make(chan struct{})
 		s.clockStop = stop
 	}
 	s.ctxMu.Unlock()
+
+	for _, msg := range pending {
+		if c != nil {
+			c.Toast(msg)
+		}
+	}
 
 	if stop != nil {
 		go s.runClockLoop(stop)
@@ -358,15 +389,27 @@ func (s *AppState) Post(fn func()) {
 }
 
 func (s *AppState) showToast(msg string) {
-	if strings.TrimSpace(msg) == "" {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
 		return
 	}
 	s.ctxMu.Lock()
 	c := s.uiCtx
-	s.ctxMu.Unlock()
-	if c != nil {
-		c.Toast(msg)
+	if c == nil {
+		s.pendingToast = append(s.pendingToast, msg)
+		s.ctxMu.Unlock()
+		return
 	}
+	s.ctxMu.Unlock()
+	c.Toast(msg)
+}
+
+// NotifyRecoveredRecordings reports recordings salvaged after an abnormal shutdown.
+func (s *AppState) NotifyRecoveredRecordings(files []media.RecordingFile) {
+	if len(files) == 0 {
+		return
+	}
+	s.showToast(fmt.Sprintf(s.T(i18n.KeyRecoveryNotice), len(files)))
 }
 
 // NotifyFrame is invoked for legacy single-pane FrameMailbox notifications.
@@ -392,10 +435,7 @@ func (s *AppState) NotifyPaneFrame(paneID string) {
 			}
 		}
 		if target != nil {
-			target.Bitmap.UpdateYUV(img)
-			if !target.HasFrame.Peek() {
-				target.HasFrame.Set(true)
-			}
+			target.applyLiveFrame(img)
 		}
 		if paneID == s.ActivePaneID.Peek() || paneID == "" {
 			s.Bitmap.UpdateYUV(img)
@@ -420,7 +460,8 @@ func (s *AppState) applyTelemetryOnMain(tel media.Telemetry) {
 
 	// Reconcile pane view models by stable PaneID so live bitmaps & transitions stay intact.
 	paneList := tel.Panes
-	if len(paneList) == 0 && (tel.Connected || tel.Recording || tel.State != media.StateIdle) {
+	// A headless recording (pane closed) reports REC state without owning a pane.
+	if len(paneList) == 0 && tel.Connected {
 		paneID := tel.ActivePaneID
 		if paneID == "" {
 			paneID = "pane-1"

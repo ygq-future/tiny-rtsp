@@ -66,13 +66,16 @@ type StreamController struct {
 	// SetWindowVisible, ClosePane, UpdateStreamMetadata) without blocking Telemetry reads.
 	opMu sync.Mutex
 
-	mu              sync.RWMutex
-	binaries        Binaries
-	caps            Capabilities
-	capsProbed      bool
-	logger          *applog.Logger
-	cfg             settings.Settings
-	panes           []*StreamSession
+	mu         sync.RWMutex
+	binaries   Binaries
+	caps       Capabilities
+	capsProbed bool
+	logger     *applog.Logger
+	cfg        settings.Settings
+	panes      []*StreamSession
+	// detached holds closed panes whose recording keeps running headless; ingest and
+	// recorder stay alive until the recording is stopped manually or the app quits.
+	detached        []*StreamSession
 	activePaneID    string
 	nextPaneSeq     atomic.Uint64
 	windowVisible   bool
@@ -331,6 +334,16 @@ func (sc *StreamController) Connect(rawURL string, transport settings.Transport)
 		shed = false
 		sc.backgroundShed = false
 	}
+	// Reconnecting a stream that is still recording headless reattaches the same
+	// session so the camera is never pulled twice (single-connection fan-out).
+	if p := sc.attachDetachedLocked(urlStr, tr, "", resolveStreamName("", urlStr, cfg)); p != nil {
+		paneCount := len(sc.panes)
+		sc.mu.Unlock()
+
+		p.reconcilePreviewAudio(bins, cfg, visible, shed, true, paneCount)
+		sc.emitTelemetry()
+		return nil
+	}
 	active := sc.activePaneLocked()
 	if active != nil {
 		active.mu.RLock()
@@ -435,6 +448,14 @@ func (sc *StreamController) OpenSingleOrFocusPane(streamID, name, rawURL string,
 		sc.emitTelemetry()
 		return existing.id, nil
 	}
+	if detached := sc.attachDetachedLocked(urlStr, tr, streamID, resolvedName); detached != nil {
+		panes := slices.Clone(sc.panes)
+		sc.mu.Unlock()
+
+		sc.reconcileAll(panes, bins, cfg, visible, shed, detached.id)
+		sc.emitTelemetry()
+		return detached.id, nil
+	}
 
 	active := sc.activePaneLocked()
 	if active == nil {
@@ -529,6 +550,14 @@ func (sc *StreamController) AddOrFocusPane(streamID, name, rawURL string, transp
 		sc.emitTelemetry()
 		return existing.id, false, nil
 	}
+	if detached := sc.attachDetachedLocked(urlStr, tr, streamID, resolvedName); detached != nil {
+		panes := slices.Clone(sc.panes)
+		sc.mu.Unlock()
+
+		sc.reconcileAll(panes, bins, cfg, visible, shed, detached.id)
+		sc.emitTelemetry()
+		return detached.id, false, nil
+	}
 
 	// Reuse a disconnected pane if one exists.
 	for _, p := range sc.panes {
@@ -613,6 +642,34 @@ func (sc *StreamController) Disconnect() {
 	sc.emitTelemetry()
 }
 
+// attachDetachedLocked moves a headless recording session matching the endpoint back
+// into the visible pane list, so the stream is never pulled twice. The caller holds
+// sc.mu and must release it before starting preview work.
+func (sc *StreamController) attachDetachedLocked(urlStr string, tr settings.Transport, streamID, name string) *StreamSession {
+	for i, p := range sc.detached {
+		p.mu.RLock()
+		same := p.connected && sameStreamEndpoint(p.url, p.transport, urlStr, tr)
+		p.mu.RUnlock()
+		if !same {
+			continue
+		}
+		sc.detached = append(sc.detached[:i], sc.detached[i+1:]...)
+		p.mu.Lock()
+		if streamID != "" {
+			p.streamID = streamID
+		}
+		if name != "" {
+			p.streamName = name
+		}
+		p.previewPaused = false
+		p.mu.Unlock()
+		sc.panes = append(sc.panes, p)
+		sc.activePaneID = p.id
+		return p
+	}
+	return nil
+}
+
 func (sc *StreamController) closePaneLocked(paneID string) {
 	sc.mu.Lock()
 	var target *StreamSession
@@ -637,9 +694,16 @@ func (sc *StreamController) closePaneLocked(paneID string) {
 			sc.activePaneID = ""
 		}
 	}
-	target.mu.Lock()
-	target.connected = false
-	target.mu.Unlock()
+	// A manual recording outlives the view: keep the ingest and recorder running
+	// headless instead of tearing the session down with the pane.
+	recording := target.recorder.Active()
+	if recording {
+		sc.detached = append(sc.detached, target)
+	} else {
+		target.mu.Lock()
+		target.connected = false
+		target.mu.Unlock()
+	}
 	panes := slices.Clone(sc.panes)
 	bins := sc.binaries
 	cfg := sc.cfg.Clone()
@@ -648,7 +712,12 @@ func (sc *StreamController) closePaneLocked(paneID string) {
 	activeID := sc.activePaneID
 	sc.mu.Unlock()
 
-	target.stopAll()
+	if recording {
+		target.preview.Stop()
+		target.audio.Stop()
+	} else {
+		target.stopAll()
+	}
 	sc.reconcileAll(panes, bins, cfg, visible, shed, activeID)
 }
 
@@ -811,12 +880,17 @@ func (sc *StreamController) StopRecordingAll() {
 	sc.opMu.Lock()
 	defer sc.opMu.Unlock()
 
-	sc.mu.RLock()
+	sc.mu.Lock()
 	panes := slices.Clone(sc.panes)
-	sc.mu.RUnlock()
+	detached := slices.Clone(sc.detached)
+	sc.detached = nil
+	sc.mu.Unlock()
 
 	for _, p := range panes {
 		p.recorder.Stop()
+	}
+	for _, p := range detached {
+		p.stopAll()
 	}
 	sc.emitTelemetry()
 }
@@ -824,8 +898,14 @@ func (sc *StreamController) StopRecordingAll() {
 func (sc *StreamController) IsRecording() bool {
 	sc.mu.RLock()
 	panes := slices.Clone(sc.panes)
+	detached := slices.Clone(sc.detached)
 	sc.mu.RUnlock()
 	for _, p := range panes {
+		if p.recorder.Active() {
+			return true
+		}
+	}
+	for _, p := range detached {
 		if p.recorder.Active() {
 			return true
 		}
@@ -1148,6 +1228,7 @@ func (sc *StreamController) UpdateStreamMetadata(
 func (sc *StreamController) SnapshotTelemetry() Telemetry {
 	sc.mu.RLock()
 	panes := slices.Clone(sc.panes)
+	detached := slices.Clone(sc.detached)
 	activeID := sc.activePaneID
 	cfg := sc.cfg.Clone()
 	ffmpegReady := sc.binaries.Ready()
@@ -1186,6 +1267,19 @@ func (sc *StreamController) SnapshotTelemetry() Telemetry {
 		activeTel = paneTels[0]
 		activeID = activeTel.PaneID
 	}
+	// Headless recordings contribute to REC state even though they own no pane.
+	for _, p := range detached {
+		recActive, recDur, recFileBytes, recFile, _ := p.recorder.Stats()
+		if !recActive {
+			continue
+		}
+		recCount++
+		recBytes += recFileBytes
+		cand := PaneTelemetry{Recording: true, RecordDuration: recDur, RecordBytes: recFileBytes, RecordFile: recFile}
+		if recPaneTel == nil || cand.RecordDuration > recPaneTel.RecordDuration {
+			recPaneTel = &cand
+		}
+	}
 
 	rss, heap := ReadMemoryUsage()
 	out := Telemetry{
@@ -1222,6 +1316,26 @@ func (sc *StreamController) SnapshotTelemetry() Telemetry {
 	return out
 }
 
+// dropStoppedDetached retires headless sessions once their recording is no longer active.
+func (sc *StreamController) dropStoppedDetached() {
+	sc.mu.Lock()
+	stopped := make([]*StreamSession, 0, len(sc.detached))
+	kept := sc.detached[:0]
+	for _, p := range sc.detached {
+		if p.recorder.Active() {
+			kept = append(kept, p)
+		} else {
+			stopped = append(stopped, p)
+		}
+	}
+	sc.detached = kept
+	sc.mu.Unlock()
+
+	for _, p := range stopped {
+		p.stopAll()
+	}
+}
+
 func (sc *StreamController) emitTelemetry() {
 	sc.mu.RLock()
 	cb := sc.onTelemetry
@@ -1241,6 +1355,7 @@ func (sc *StreamController) runTelemetryLoop() {
 		case <-sc.telemetryStop:
 			return
 		case <-ticker.C:
+			sc.dropStoppedDetached()
 			sc.emitTelemetry()
 		}
 	}
@@ -1263,7 +1378,9 @@ func (sc *StreamController) Shutdown(timeout time.Duration) {
 	}
 	close(sc.telemetryStop)
 	panes := slices.Clone(sc.panes)
+	detached := slices.Clone(sc.detached)
 	sc.panes = nil
+	sc.detached = nil
 	sc.activePaneID = ""
 	sc.mu.Unlock()
 
@@ -1274,6 +1391,11 @@ func (sc *StreamController) Shutdown(timeout time.Duration) {
 		defer close(done)
 		var wg sync.WaitGroup
 		for _, p := range panes {
+			wg.Go(func() {
+				p.stopAll()
+			})
+		}
+		for _, p := range detached {
 			wg.Go(func() {
 				p.stopAll()
 			})
