@@ -4,7 +4,7 @@
 
 # TinyRTSP
 
-**An ultra-low-memory Windows RTSP live viewer and 24×7 timestamped recorder.**
+**An ultra-low-memory RTSP live viewer and 24×7 timestamped recorder for Windows, Linux and macOS.**
 
 One RTSP pull, three consumers, zero re-encoding on ingest — built in pure Go on the
 [MyGo 1.0](https://github.com/egoist/mygo) retained GPU UI engine with a minimalist
@@ -13,9 +13,7 @@ monochrome interface.
 [![Release](https://img.shields.io/github/v/release/ygq-future/tiny-rtsp?sort=semver&label=release&color=111)](https://github.com/ygq-future/tiny-rtsp/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/ygq-future/tiny-rtsp/total?label=downloads&color=111)](https://github.com/ygq-future/tiny-rtsp/releases)
 [![License](https://img.shields.io/github/license/ygq-future/tiny-rtsp?label=license&color=111)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-111)](#system-requirements)
 [![Go](https://img.shields.io/github/go-mod/go-version/ygq-future/tiny-rtsp?label=go&color=111)](#tech-stack)
-[![CI](https://github.com/ygq-future/tiny-rtsp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ygq-future/tiny-rtsp/actions/workflows/ci.yml)
 [![UI Engine](https://img.shields.io/badge/UI-MyGo%201.0-111?link=https%3A%2F%2Fgithub.com%2Fegoist%2Fmygo)](https://github.com/egoist/mygo)
 
 </div>
@@ -95,28 +93,49 @@ Deeper detail — module boundaries, the core file map and the enforced invarian
 
 ## Download & install
 
-Every release is a **Windows x64** self-contained executable; Go is compiled with
-`CGO_ENABLED=0`, so there is no runtime to install and no C toolchain needed.
+Every release is a set of self-contained binaries compiled with `CGO_ENABLED=0`, so there is
+no runtime to install and no C toolchain needed. Windows is the primary target; Linux and
+macOS builds ship from the same commit.
 
-| Artifact | Purpose |
-| --- | --- |
-| [`TinyRTSP-v1.0.0-windows-amd64.exe`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-windows-amd64.exe) | Standalone binary. Data lives in `%APPDATA%\tiny-rtsp`. |
-| [`TinyRTSP-v1.0.0-windows-amd64-portable.zip`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-windows-amd64-portable.zip) | The same binary plus the `portable` marker, so data stays beside the executable. |
-| [`SHA256SUMS.txt`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/SHA256SUMS.txt) | Checksums for both artifacts. |
+| Artifact | Platform | Notes |
+| --- | --- | --- |
+| [`TinyRTSP-v1.0.0-windows-amd64.exe`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-windows-amd64.exe) | Windows x64 | Standalone binary; data lives in `%APPDATA%\tiny-rtsp`. |
+| [`TinyRTSP-v1.0.0-windows-amd64-portable.zip`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-windows-amd64-portable.zip) | Windows x64 | The same binary plus the `portable` marker, so data stays beside the executable. |
+| [`TinyRTSP-v1.0.0-linux-amd64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-linux-amd64.tar.gz) | Linux x64 | Contains `TinyRTSP` (mode 0755). |
+| [`TinyRTSP-v1.0.0-linux-arm64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-linux-arm64.tar.gz) | Linux arm64 | Contains `TinyRTSP` (mode 0755). |
+| [`TinyRTSP-v1.0.0-darwin-arm64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-darwin-arm64.tar.gz) | macOS Apple silicon | Contains `TinyRTSP` (mode 0755). |
+| [`TinyRTSP-v1.0.0-darwin-amd64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-darwin-amd64.tar.gz) | macOS Intel | Contains `TinyRTSP` (mode 0755). |
+| [`SHA256SUMS.txt`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/SHA256SUMS.txt) | — | Checksums for every artifact. |
 
 Verify a download before running it:
 
 ```powershell
+# Windows
 Get-FileHash -Algorithm SHA256 .\TinyRTSP-v1.0.0-windows-amd64.exe
-# compare against the matching line in SHA256SUMS.txt
 ```
 
-**FFmpeg is required.** Place `ffmpeg.exe` (and optionally `ffprobe.exe`) in one of these,
-in order of precedence:
+```bash
+# Linux / macOS
+sha256sum -c SHA256SUMS.txt --ignore-missing    # Linux
+shasum -a 256 -c SHA256SUMS.txt                 # macOS
+```
+
+Extract a POSIX build and run it:
+
+```bash
+tar -xzf TinyRTSP-v1.0.0-linux-amd64.tar.gz
+./TinyRTSP
+```
+
+> macOS builds are not code-signed or notarized, so Gatekeeper may require
+> `xattr -d com.apple.quarantine ./TinyRTSP` (or right-click → Open).
+
+**FFmpeg is required.** Place `ffmpeg` (and optionally `ffprobe`) in one of these, in order
+of precedence:
 
 1. `PATH`
-2. `<exe-dir>\bin\`
-3. `<appdata>\bin\`
+2. `<exe-dir>/bin/`
+3. `<appdata>/bin/`
 
 ## Usage
 
