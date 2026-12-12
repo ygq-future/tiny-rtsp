@@ -38,7 +38,10 @@ func NewPreviewRunner(hub *TSHub, mailbox *FrameMailbox, logger *applog.Logger) 
 	}
 }
 
-func buildPreviewArgs(maxHeight int) []string {
+func buildPreviewArgs(maxHeight, threads int) []string {
+	if threads <= 0 {
+		threads = 2
+	}
 	args := []string{
 		"-hide_banner",
 		"-loglevel", "error",
@@ -47,7 +50,7 @@ func buildPreviewArgs(maxHeight int) []string {
 		"-flags", "low_delay",
 		"-probesize", "200000",
 		"-analyzeduration", "200000",
-		"-threads", "2",
+		"-threads", fmt.Sprintf("%d", threads),
 		"-f", "mpegts",
 		"-i", "pipe:0",
 		"-an",
@@ -63,10 +66,14 @@ func buildPreviewArgs(maxHeight int) []string {
 	return args
 }
 
-func (p *PreviewRunner) Start(ffmpegPath string, maxHeight int) {
+func (p *PreviewRunner) Start(ffmpegPath string, maxHeight int, threads ...int) {
 	p.Stop()
 	if ffmpegPath == "" {
 		return
+	}
+	th := 2
+	if len(threads) > 0 && threads[0] > 0 {
+		th = threads[0]
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -77,7 +84,7 @@ func (p *PreviewRunner) Start(ffmpegPath string, maxHeight int) {
 	p.active = true
 	p.mu.Unlock()
 
-	go p.runLoop(ctx, done, ffmpegPath, maxHeight)
+	go p.runLoop(ctx, done, ffmpegPath, maxHeight, th)
 }
 
 func (p *PreviewRunner) Stop() {
@@ -125,7 +132,7 @@ func (p *PreviewRunner) Metrics() (width, height int, fps float64) {
 	return width, height, fps
 }
 
-func (p *PreviewRunner) runLoop(ctx context.Context, done chan struct{}, ffmpegPath string, maxHeight int) {
+func (p *PreviewRunner) runLoop(ctx context.Context, done chan struct{}, ffmpegPath string, maxHeight, threads int) {
 	defer close(done)
 	stderrRing := newRingStderr(4 * 1024)
 
@@ -134,7 +141,7 @@ func (p *PreviewRunner) runLoop(ctx context.Context, done chan struct{}, ffmpegP
 			return
 		}
 		stderrRing.Reset()
-		_ = p.runOnce(ctx, ffmpegPath, maxHeight, stderrRing)
+		_ = p.runOnce(ctx, ffmpegPath, maxHeight, threads, stderrRing)
 		if ctx.Err() != nil {
 			return
 		}
@@ -148,14 +155,14 @@ func (p *PreviewRunner) runLoop(ctx context.Context, done chan struct{}, ffmpegP
 	}
 }
 
-func (p *PreviewRunner) runOnce(ctx context.Context, ffmpegPath string, maxHeight int, stderrRing *ringStderr) error {
+func (p *PreviewRunner) runOnce(ctx context.Context, ffmpegPath string, maxHeight, threads int, stderrRing *ringStderr) error {
 	sub, unsub := p.hub.Subscribe("preview")
 	defer unsub()
 
 	procCtx, procCancel := context.WithCancel(ctx)
 	defer procCancel()
 
-	cmd := exec.CommandContext(procCtx, ffmpegPath, buildPreviewArgs(maxHeight)...)
+	cmd := exec.CommandContext(procCtx, ffmpegPath, buildPreviewArgs(maxHeight, threads)...)
 	configureBackgroundCmd(cmd)
 	cmd.Stderr = stderrRing
 

@@ -70,4 +70,4 @@ Quality tooling is pinned to `gopls v0.23.0` and `golangci-lint v2.15.0` (see [d
 git config core.hooksPath .githooks   # pre-commit: full quality gate; commit-msg: Conventional Commits
 ```
 
-> **Portable Mode**: Place an empty `portable` file next to the `tiny-rtsp` executable to store `settings.json`, `logs/`, and `recordings/` inside `<exe-dir>/data/`.
+> **Portable Mode**: Place an empty `portable` file next to the `TinyRTSP.exe` executable to store `settings.json`, `logs/`, and `recordings/` inside `<exe-dir>/data/`.

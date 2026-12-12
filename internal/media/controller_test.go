@@ -1,13 +1,16 @@
 package media
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"image/png"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,48 +38,84 @@ func reserveFreePort(t *testing.T) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
-func TestControllerEndToEndPreviewBurnInAndBackground(t *testing.T) {
-	bins := requireFFmpeg(t)
-	tmp := t.TempDir()
-	outDir := filepath.Join(tmp, "recordings")
-
-	// Start a live FFmpeg MPEG-TS TCP stream server on an ephemeral port?
-	// Easier & deterministic without port races: create a 12-second real H.264+AAC .ts file first
-	// OR spawn ffmpeg -f lavfi -i testsrc2=s=320x240:r=15 -f lavfi -i sine=f=440:r=48000 -t 12 ...
-	// Actually, let's serve over a local FIFO or tcp listen! Let's check a free port or FIFO:
-	// On Linux, a local file fed with FFmpeg or a real HTTP/TCP stream works great. Wait: if FFmpeg
-	// reads a file directly with `-i file.ts`, it reads 12s of frames in 0.1s (still valid!), OR
-	// with a FIFO + real-time writer it paces at real-time 15fps! Let's use a real-time TCP stream
-	// on a randomly chosen free local port so Preview, Background Pause/Resume, and Burn-in Recording
-	// all run concurrently over live network bytes!
-	// Even simpler: use a file or local TCP? Let's test `tcp://127.0.0.1:<port>?listen=1` in background.
+func startLocalTestStream(t *testing.T, ffmpegPath string, durationSec int, withAudio bool) string {
+	t.Helper()
 	port := reserveFreePort(t)
 	streamURL := fmt.Sprintf("tcp://127.0.0.1:%d", port)
 	serverURL := fmt.Sprintf("tcp://127.0.0.1:%d?listen=1", port)
 
-	srvCmd := exec.Command(
-		bins.FFmpeg,
+	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-re",
 		"-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15",
-		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-		"-t", "20",
+	}
+	if withAudio {
+		args = append(args, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000")
+	}
+	args = append(args,
+		"-t", fmt.Sprintf("%d", durationSec),
 		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", "15",
-		"-c:a", "aac", "-b:a", "64k",
-		"-f", "mpegts", serverURL,
 	)
+	if withAudio {
+		args = append(args, "-c:a", "aac", "-b:a", "64k")
+	}
+	args = append(args, "-f", "mpegts", serverURL)
+
+	srvCmd := exec.Command(ffmpegPath, args...)
 	if err := srvCmd.Start(); err != nil {
 		t.Fatalf("start stream server: %v", err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if srvCmd.Process != nil {
 			_ = srvCmd.Process.Kill()
 			_ = srvCmd.Wait()
 		}
-	}()
-
-	// Give FFmpeg TCP server 250ms to bind socket.
+	})
 	time.Sleep(250 * time.Millisecond)
+	return streamURL
+}
+
+func topLevelMP4Boxes(t *testing.T, path string) []string {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	var boxes []string
+	var hdr [8]byte
+	for {
+		if _, err := io.ReadFull(f, hdr[:]); err != nil {
+			break
+		}
+		sz := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		tag := string(hdr[4:8])
+		boxes = append(boxes, tag)
+		if sz == 1 {
+			var ext [8]byte
+			if _, err := io.ReadFull(f, ext[:]); err != nil {
+				break
+			}
+			sz = int64(binary.BigEndian.Uint64(ext[:])) - 16
+		} else {
+			sz -= 8
+		}
+		if sz < 0 {
+			break
+		}
+		if _, err := f.Seek(sz, io.SeekCurrent); err != nil {
+			break
+		}
+	}
+	return boxes
+}
+
+func TestControllerEndToEndPreviewBurnInGraceAndFaststart(t *testing.T) {
+	bins := requireFFmpeg(t)
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "recordings")
+	streamURL := startLocalTestStream(t, bins.FFmpeg, 22, true)
 
 	cfg := settings.Default(outDir)
 	cfg.LastURL = streamURL
@@ -86,6 +125,9 @@ func TestControllerEndToEndPreviewBurnInAndBackground(t *testing.T) {
 	cfg.TimestampPosition = settings.PosBottomLeft
 	cfg.TimestampFontSize = 24
 	cfg.PausePreviewInBackground = true
+	cfg.Streams = []settings.StreamPreset{
+		{ID: "cam1", Name: "前门测试", URL: streamURL, Transport: settings.TransportTCP},
+	}
 
 	frameCh := make(chan struct{}, 16)
 	sc := NewStreamController(bins, cfg, applog.NewLogger(nil), func() {
@@ -94,6 +136,7 @@ func TestControllerEndToEndPreviewBurnInAndBackground(t *testing.T) {
 		default:
 		}
 	}, nil)
+	sc.SetBackgroundGrace(450 * time.Millisecond)
 	defer sc.Shutdown(4 * time.Second)
 
 	if err := sc.Connect(streamURL, settings.TransportTCP); err != nil {
@@ -117,7 +160,7 @@ func TestControllerEndToEndPreviewBurnInAndBackground(t *testing.T) {
 		}
 	}
 
-	// 2. Save PNG snapshot from live display buffer.
+	// 2. Save PNG snapshot into <outDir>/<stream>/<date>/snapshot_*.png.
 	snapPath, err := sc.SaveSnapshot()
 	if err != nil {
 		t.Fatalf("SaveSnapshot: %v", err)
@@ -125,26 +168,60 @@ func TestControllerEndToEndPreviewBurnInAndBackground(t *testing.T) {
 	if _, err := os.Stat(snapPath); err != nil {
 		t.Fatalf("snapshot missing: %v", err)
 	}
+	if !strings.Contains(snapPath, SanitizeStreamName("前门测试")) {
+		t.Fatalf("expected snapshot inside stream subfolder, got %s", snapPath)
+	}
 
-	// 3. Start recording with burned-in timestamp OSD.
+	// 3. Start recording with burned-in timestamp OSD and verify live RecordBytes > 0 during capture.
 	if err := sc.StartRecording(); err != nil {
 		t.Fatalf("StartRecording: %v", err)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	var liveBytes int64
+	bytesDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(bytesDeadline) {
+		tel := sc.SnapshotTelemetry()
+		if tel.RecordBytes > 0 {
+			liveBytes = tel.RecordBytes
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if liveBytes <= 0 {
+		t.Fatalf("expected live RecordBytes > 0 while recording is active")
+	}
 
-	// 4. Hide window to background -> preview decoder must stop while recorder keeps running!
+	// 4. Grace-period hide (< 450ms) must NOT tear down preview!
 	sc.SetWindowVisible(false)
-	time.Sleep(1200 * time.Millisecond)
-	bgTel := sc.SnapshotTelemetry()
-	if bgTel.PreviewActive {
-		t.Fatalf("expected preview to pause in background")
+	time.Sleep(150 * time.Millisecond)
+	graceTel := sc.SnapshotTelemetry()
+	if !graceTel.PreviewActive || graceTel.BackgroundShed {
+		t.Fatalf("expected preview to remain warm within grace period, got %+v", graceTel)
+	}
+	sc.SetWindowVisible(true)
+	time.Sleep(100 * time.Millisecond)
+	if !sc.SnapshotTelemetry().PreviewActive {
+		t.Fatalf("expected preview active after quick restore")
+	}
+
+	// 5. Full background hide (> 450ms) sheds preview while recording continues uninterrupted!
+	sc.SetWindowVisible(false)
+	shedDeadline := time.Now().Add(2 * time.Second)
+	var bgTel Telemetry
+	for time.Now().Before(shedDeadline) {
+		bgTel = sc.SnapshotTelemetry()
+		if bgTel.BackgroundShed && !bgTel.PreviewActive {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !bgTel.BackgroundShed || bgTel.PreviewActive {
+		t.Fatalf("expected preview to shed after grace period, got %+v", bgTel)
 	}
 	if !bgTel.Recording {
-		t.Fatalf("expected recording to continue in background")
+		t.Fatalf("expected recording to continue uninterrupted in background")
 	}
-	t.Logf("Background RSS=%.2f MB Heap=%.2f MB RecBytes=%d", float64(bgTel.RSSBytes)/(1<<20), float64(bgTel.HeapBytes)/(1<<20), bgTel.RecordBytes)
 
-	// 5. Restore window visibility -> preview decoder resumes seamlessly.
+	// 6. Restore window visibility -> preview decoder resumes seamlessly.
 	sc.SetWindowVisible(true)
 	resumeDeadline := time.After(6 * time.Second)
 	resumed := false
@@ -170,8 +247,24 @@ func TestControllerEndToEndPreviewBurnInAndBackground(t *testing.T) {
 	if files[0].Size < 4096 {
 		t.Fatalf("recorded file suspiciously small: %d bytes", files[0].Size)
 	}
+	// Verify <outDir>/<stream>/<YYYY-MM-DD>/*.mp4 folder hierarchy.
+	wantSubdir := DateRecordDir(outDir, "前门测试", time.Now())
+	if filepath.Dir(recFile) != wantSubdir {
+		t.Fatalf("recorded file %s not in expected <stream>/<date> folder %s", recFile, wantSubdir)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(wantSubdir, "*"+stagingMKVSuffix)); len(matches) != 0 {
+		t.Fatalf("expected staging .recording.mkv to be cleaned up, found %v", matches)
+	}
 
-	// 6. Verify recorded MP4 with ffprobe.
+	// Verify +faststart layout: moov appears BEFORE mdat!
+	boxes := topLevelMP4Boxes(t, recFile)
+	moovIdx := slices.Index(boxes, "moov")
+	mdatIdx := slices.Index(boxes, "mdat")
+	if moovIdx < 0 || mdatIdx < 0 || moovIdx > mdatIdx {
+		t.Fatalf("expected faststart MP4 with moov before mdat, got boxes=%v", boxes)
+	}
+
+	// 7. Verify recorded MP4 with ffprobe.
 	probeOut, err := exec.Command(bins.FFprobe,
 		"-v", "error", "-show_streams", "-show_format", "-of", "json", recFile,
 	).CombinedOutput()
@@ -199,7 +292,7 @@ func TestControllerEndToEndPreviewBurnInAndBackground(t *testing.T) {
 		t.Fatalf("expected H.264 320x240 stream in %s, got %s", recFile, string(probeOut))
 	}
 
-	// 7. Extract a frame from recorded MP4 and verify the bottom-left OSD dark box was burned in.
+	// 8. Extract a frame from recorded MP4 and verify the bottom-left OSD dark box was burned in.
 	framePNG := filepath.Join(tmp, "check_osd.png")
 	if out, err := exec.Command(bins.FFmpeg,
 		"-hide_banner", "-loglevel", "error",
@@ -216,7 +309,6 @@ func TestControllerEndToEndPreviewBurnInAndBackground(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode extracted frame: %v", err)
 	}
-	// Check OSD region near (28, 200) has high-contrast dark box pixels and white glyph pixels.
 	hasDarkBox := false
 	hasBrightGlyph := false
 	for y := 180; y < 230; y++ {
@@ -236,34 +328,143 @@ func TestControllerEndToEndPreviewBurnInAndBackground(t *testing.T) {
 	}
 }
 
+func TestControllerDuplicateClickNoReconnect(t *testing.T) {
+	bins := requireFFmpeg(t)
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "rec_dup")
+	streamURL := startLocalTestStream(t, bins.FFmpeg, 10, false)
+
+	cfg := settings.Default(outDir)
+	cfg.Streams = []settings.StreamPreset{
+		{ID: "cam1", Name: "Cam1", URL: streamURL, Transport: settings.TransportTCP},
+	}
+
+	frameCh := make(chan struct{}, 8)
+	sc := NewStreamController(bins, cfg, applog.NewLogger(nil), func() {
+		select {
+		case frameCh <- struct{}{}:
+		default:
+		}
+	}, nil)
+	defer sc.Shutdown(4 * time.Second)
+
+	paneID, err := sc.OpenSingleOrFocusPane("cam1", "Cam1", streamURL, settings.TransportTCP)
+	if err != nil {
+		t.Fatalf("first OpenSingleOrFocusPane: %v", err)
+	}
+
+	select {
+	case <-frameCh:
+		sc.ConsumeDisplayFrame()
+	case <-time.After(6 * time.Second):
+		t.Fatalf("timed out waiting for initial frame")
+	}
+
+	sc.mu.RLock()
+	origIngest := sc.panes[0].ingest
+	origHub := sc.panes[0].hub
+	sc.mu.RUnlock()
+	beforeBytes := origHub.TotalBytes()
+
+	// Re-click the exact same stream multiple times -> must stay live with zero ingest restart!
+	paneID2, err := sc.OpenSingleOrFocusPane("cam1", "Cam1", streamURL, settings.TransportTCP)
+	if err != nil {
+		t.Fatalf("duplicate OpenSingleOrFocusPane: %v", err)
+	}
+	if paneID2 != paneID {
+		t.Fatalf("expected same paneID %s, got %s", paneID, paneID2)
+	}
+	if err := sc.Connect(streamURL, settings.TransportTCP); err != nil {
+		t.Fatalf("duplicate Connect: %v", err)
+	}
+
+	time.Sleep(350 * time.Millisecond)
+	tel := sc.SnapshotTelemetry()
+	if len(tel.Panes) != 1 || tel.ReconnectCount != 0 || tel.State != StateLive {
+		t.Fatalf("expected uninterrupted single live pane without reconnect, got %+v", tel)
+	}
+	if origHub.TotalBytes() <= beforeBytes {
+		t.Fatalf("expected hub bytes to keep increasing without reset: before=%d after=%d", beforeBytes, origHub.TotalBytes())
+	}
+	_ = origIngest
+}
+
+func TestControllerMultiPaneRecordingAndRename(t *testing.T) {
+	bins := requireFFmpeg(t)
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "rec_multi")
+	urlA := startLocalTestStream(t, bins.FFmpeg, 15, false)
+	urlB := startLocalTestStream(t, bins.FFmpeg, 15, false)
+
+	cfg := settings.Default(outDir)
+	cfg.SegmentMinutes = 0
+	cfg.TimestampEnabled = false
+	cfg.RecordAudio = false
+	cfg.Streams = []settings.StreamPreset{
+		{ID: "a", Name: "Cam_A", URL: urlA, Transport: settings.TransportTCP},
+		{ID: "b", Name: "Cam_B", URL: urlB, Transport: settings.TransportTCP},
+	}
+
+	sc := NewStreamController(bins, cfg, applog.NewLogger(nil), nil, nil)
+	defer sc.Shutdown(4 * time.Second)
+
+	paneA, addedA, err := sc.AddOrFocusPane("a", "Cam_A", urlA, settings.TransportTCP)
+	if err != nil || !addedA {
+		t.Fatalf("AddOrFocusPane A failed: added=%v err=%v", addedA, err)
+	}
+	paneB, addedB, err := sc.AddOrFocusPane("b", "Cam_B", urlB, settings.TransportTCP)
+	if err != nil || !addedB {
+		t.Fatalf("AddOrFocusPane B failed: added=%v err=%v", addedB, err)
+	}
+
+	// Record only paneA first.
+	if err := sc.StartRecordingPane(paneA); err != nil {
+		t.Fatalf("StartRecordingPane A: %v", err)
+	}
+	time.Sleep(1000 * time.Millisecond)
+	tel1 := sc.SnapshotTelemetry()
+	if tel1.RecordingCount != 1 {
+		t.Fatalf("expected RecordingCount=1, got %d", tel1.RecordingCount)
+	}
+
+	// Start recording paneB concurrently -> both recording!
+	if err := sc.StartRecordingPane(paneB); err != nil {
+		t.Fatalf("StartRecordingPane B: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	tel2 := sc.SnapshotTelemetry()
+	if tel2.RecordingCount != 2 {
+		t.Fatalf("expected RecordingCount=2, got %d", tel2.RecordingCount)
+	}
+
+	// Rename Cam_A -> Cam_A_Renamed while actively recording!
+	if err := sc.UpdateStreamMetadata("a", "Cam_A", "Cam_A_Renamed", urlA, urlA, settings.TransportTCP); err != nil {
+		t.Fatalf("UpdateStreamMetadata: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+
+	sc.StopRecordingAll()
+	sc.ClosePane(paneA)
+	sc.ClosePane(paneB)
+
+	renamedFiles := ListRecentRecordings(StreamRecordDir(outDir, "Cam_A_Renamed"), 0)
+	camBFiles := ListRecentRecordings(StreamRecordDir(outDir, "Cam_B"), 0)
+	if len(renamedFiles) == 0 {
+		t.Fatalf("expected recordings inside renamed directory Cam_A_Renamed")
+	}
+	if len(camBFiles) == 0 {
+		t.Fatalf("expected recordings inside Cam_B directory")
+	}
+	if _, err := os.Stat(StreamRecordDir(outDir, "Cam_A")); !os.IsNotExist(err) {
+		t.Fatalf("expected old Cam_A directory to be renamed away")
+	}
+}
+
 func TestControllerCopySRTMode(t *testing.T) {
 	bins := requireFFmpeg(t)
 	tmp := t.TempDir()
 	outDir := filepath.Join(tmp, "rec_srt")
-
-	port := reserveFreePort(t)
-	streamURL := fmt.Sprintf("tcp://127.0.0.1:%d", port)
-	serverURL := fmt.Sprintf("tcp://127.0.0.1:%d?listen=1", port)
-
-	srvCmd := exec.Command(
-		bins.FFmpeg,
-		"-hide_banner", "-loglevel", "error",
-		"-re",
-		"-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15",
-		"-t", "10",
-		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", "15",
-		"-f", "mpegts", serverURL,
-	)
-	if err := srvCmd.Start(); err != nil {
-		t.Fatalf("start stream server: %v", err)
-	}
-	defer func() {
-		if srvCmd.Process != nil {
-			_ = srvCmd.Process.Kill()
-			_ = srvCmd.Wait()
-		}
-	}()
-	time.Sleep(250 * time.Millisecond)
+	streamURL := startLocalTestStream(t, bins.FFmpeg, 10, false)
 
 	cfg := settings.Default(outDir)
 	cfg.LastURL = streamURL
@@ -286,7 +487,7 @@ func TestControllerCopySRTMode(t *testing.T) {
 	if len(files) != 1 {
 		t.Fatalf("expected 1 recording file, got %d", len(files))
 	}
-	srtPath := strings.TrimSuffix(files[0].Path, ".mp4") + ".srt"
+	srtPath := srtPathForVideo(files[0].Path)
 	srtBytes, err := os.ReadFile(srtPath)
 	if err != nil {
 		t.Fatalf("missing companion .srt file: %v", err)
@@ -300,36 +501,11 @@ func TestControllerSegmentedMP4(t *testing.T) {
 	bins := requireFFmpeg(t)
 	tmp := t.TempDir()
 	outDir := filepath.Join(tmp, "rec_seg")
-
-	port := reserveFreePort(t)
-	streamURL := fmt.Sprintf("tcp://127.0.0.1:%d", port)
-	serverURL := fmt.Sprintf("tcp://127.0.0.1:%d?listen=1", port)
-
-	srvCmd := exec.Command(
-		bins.FFmpeg,
-		"-hide_banner", "-loglevel", "error",
-		"-re",
-		"-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15",
-		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-		"-t", "10",
-		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", "15",
-		"-c:a", "aac", "-b:a", "64k",
-		"-f", "mpegts", serverURL,
-	)
-	if err := srvCmd.Start(); err != nil {
-		t.Fatalf("start stream server: %v", err)
-	}
-	defer func() {
-		if srvCmd.Process != nil {
-			_ = srvCmd.Process.Kill()
-			_ = srvCmd.Wait()
-		}
-	}()
-	time.Sleep(250 * time.Millisecond)
+	streamURL := startLocalTestStream(t, bins.FFmpeg, 10, true)
 
 	cfg := settings.Default(outDir)
 	cfg.LastURL = streamURL
-	cfg.SegmentMinutes = 15 // segmented MP4 muxer path
+	cfg.SegmentMinutes = 15
 	cfg.TimestampEnabled = true
 	cfg.TimestampMode = settings.TimestampBurnIn
 	cfg.RecordAudio = true
@@ -340,12 +516,18 @@ func TestControllerSegmentedMP4(t *testing.T) {
 	if err := sc.StartRecording(); err != nil {
 		t.Fatalf("StartRecording: %v", err)
 	}
-	time.Sleep(2000 * time.Millisecond)
+	time.Sleep(2200 * time.Millisecond)
 	sc.StopRecording()
 	sc.Disconnect()
 
 	files := ListRecentRecordings(outDir, 0)
-	if len(files) == 0 || files[0].Size < 2048 {
-		t.Fatalf("expected non-empty segmented MP4 file, got %+v", files)
+	if len(files) == 0 || files[0].Size < 2048 || filepath.Ext(files[0].Path) != ".mp4" {
+		t.Fatalf("expected non-empty finalized segmented MP4 file, got %+v", files)
+	}
+	boxes := topLevelMP4Boxes(t, files[0].Path)
+	moovIdx := slices.Index(boxes, "moov")
+	mdatIdx := slices.Index(boxes, "mdat")
+	if moovIdx < 0 || mdatIdx < 0 || moovIdx > mdatIdx {
+		t.Fatalf("expected faststart segmented MP4 with moov before mdat, got boxes=%v", boxes)
 	}
 }

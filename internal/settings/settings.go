@@ -98,6 +98,18 @@ var SupportedFormats = []string{
 	"%Y-%m-%dT%H:%M:%S",
 }
 
+// TimestampGoLayout maps a supported strftime format string to a Go time layout.
+func TimestampGoLayout(fmtStr string) string {
+	switch fmtStr {
+	case "%Y/%m/%d %H:%M:%S":
+		return "2006/01/02 15:04:05"
+	case "%Y-%m-%dT%H:%M:%S":
+		return "2006-01-02T15:04:05"
+	default:
+		return "2006-01-02 15:04:05"
+	}
+}
+
 // Default returns sane defaults tuned for ultra-low-memory 24/7 operation.
 func Default(defaultOutputDir string) Settings {
 	return Settings{

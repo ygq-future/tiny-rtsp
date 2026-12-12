@@ -133,6 +133,9 @@ func renderTitleStatusPill(st *AppState) {
 
 	labelText := func() string {
 		if st.Recording.Get() {
+			if cnt := st.RecordingCount.Get(); cnt > 1 {
+				return fmt.Sprintf("%s %d · %s", st.T(i18n.KeyStatusRec), cnt, FormatDuration(st.RecordDuration.Get()))
+			}
 			return fmt.Sprintf("%s %s", st.T(i18n.KeyStatusRec), FormatDuration(st.RecordDuration.Get()))
 		}
 		switch st.ConnState.Get() {

@@ -164,6 +164,13 @@ var Spacing = struct {
 	StatusDotSize              float32
 	SettingsModalChromeReserve float32
 	SettingsModalMinBodyHeight float32
+	PaneGridGap                float32
+	ConnectBtnWidth            float32
+	TransportRecBtnWidth       float32
+	TransportMultiRecBtnWidth  float32
+	TransportTimerWidth        float32
+	TransportRAMWidth          float32
+	TransportBitrateWidth      float32
 }{
 	XS:                         4,
 	SM:                         8,
@@ -183,6 +190,13 @@ var Spacing = struct {
 	StatusDotSize:              6,
 	SettingsModalChromeReserve: 96,
 	SettingsModalMinBodyHeight: 240,
+	PaneGridGap:                4,
+	ConnectBtnWidth:            88,
+	TransportRecBtnWidth:       112,
+	TransportMultiRecBtnWidth:  88,
+	TransportTimerWidth:        164,
+	TransportRAMWidth:          86,
+	TransportBitrateWidth:      78,
 }
 
 // Radius defines centralized corner radii in DIPs matching tiny-cut.
@@ -200,11 +214,12 @@ var Radius = struct {
 	Pill: 999,
 }
 
-// Motion defines centralized UI animation durations (120–180ms) matching tiny-cut.
+// Motion defines centralized UI animation durations (120–200ms) matching tiny-cut.
 var Motion = struct {
 	Fast         time.Duration
 	Standard     time.Duration
 	Smooth       time.Duration
+	Sidebar      time.Duration
 	Hover        time.Duration
 	Press        time.Duration
 	TooltipDelay time.Duration
@@ -212,6 +227,7 @@ var Motion = struct {
 	Fast:         120 * time.Millisecond,
 	Standard:     150 * time.Millisecond,
 	Smooth:       180 * time.Millisecond,
+	Sidebar:      200 * time.Millisecond,
 	Hover:        120 * time.Millisecond,
 	Press:        60 * time.Millisecond,
 	TooltipDelay: 420 * time.Millisecond,
@@ -230,6 +246,12 @@ var (
 	ColorPreviewStageBg    = s.LightDark(LightPalette.PreviewStageBg, DarkPalette.PreviewStageBg)
 	ColorPreviewOverlayBg  = s.LightDark(LightPalette.PreviewOverlayBg, DarkPalette.PreviewOverlayBg)
 	ColorPreviewOverlayBdr = s.LightDark(s.RGBA(24, 24, 27, 0.14), s.RGBA(250, 250, 250, 0.14))
+	ColorTimestampBg       = s.RGBA(0, 0, 0, 0.62)
+	ColorTimestampText     = s.Hex("#fafafa")
+	ColorDropOverlayBg     = s.LightDark(s.RGBA(255, 255, 255, 0.84), s.RGBA(9, 9, 11, 0.82))
+	ColorDropBorder        = s.LightDark(LightPalette.Accent, DarkPalette.Accent)
+	ColorPaneBorder        = s.LightDark(LightPalette.Border, DarkPalette.Border)
+	ColorPaneActiveBorder  = s.LightDark(LightPalette.Accent, DarkPalette.AccentHover)
 	ColorTooltipBg         = s.LightDark(LightPalette.TooltipBg, DarkPalette.TooltipBg)
 	ColorTooltipBorder     = s.LightDark(LightPalette.TooltipBorder, DarkPalette.TooltipBorder)
 	ColorTooltipText       = s.LightDark(LightPalette.TooltipText, DarkPalette.TooltipText)
@@ -243,7 +265,7 @@ var (
 	ColorScrollbar         = s.LightDark(s.RGBA(9, 9, 11, 0.22), s.RGBA(250, 250, 250, 0.24))
 )
 
-// Reusable MyGo 1.0 transition attributes mirroring tiny-cut's fluid 120–180ms motion.
+// Reusable MyGo 1.0 transition attributes mirroring tiny-cut's fluid 120–200ms motion.
 var (
 	ColorTransition = ui.Animate(&ui.Transition{
 		Animation: ui.Animation{Duration: Motion.Hover, Ease: ui.EaseOut},
@@ -261,9 +283,27 @@ var (
 	})
 
 	SidebarTransition = ui.Animate(&ui.Transition{
-		Animation: ui.Animation{Duration: Motion.Smooth, Ease: ui.EaseOut},
+		Animation: ui.Animation{Duration: Motion.Sidebar, Ease: ui.EaseOut},
 		Width:     true,
 		Opacity:   true,
+		Colors:    true,
+	})
+
+	GridPaneTransition = ui.Animate(&ui.Transition{
+		Animation:    ui.Animation{Duration: Motion.Sidebar, Ease: ui.EaseOut},
+		ExitDuration: Motion.Fast,
+		ExitEase:     ui.EaseIn,
+		Position:     true,
+		Size:         true,
+		Opacity:      true,
+		Pose:         true,
+		Colors:       true,
+	})
+
+	DropZoneTransition = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: Motion.Standard, Ease: ui.EaseOut},
+		Opacity:   true,
+		Pose:      true,
 		Colors:    true,
 	})
 

@@ -153,11 +153,7 @@ func Run() {
 		bins,
 		cfg,
 		logger,
-		func() {
-			if state != nil {
-				state.NotifyFrame()
-			}
-		},
+		nil,
 		func(tel media.Telemetry) {
 			if state != nil {
 				state.ApplyTelemetry(tel)
@@ -167,18 +163,15 @@ func Run() {
 
 	state = appUI.NewAppState(cfg, Version, bins.Ready(), appUI.AppHooks{
 		Controller: controller,
+		DataDir:    paths.DataDir,
+		Portable:   paths.Portable,
 		SaveSettings: func(s settings.Settings) {
 			if err := settings.Save(paths.SettingsFile, s, paths.Recordings); err != nil {
 				logger.Warnf("save settings failed: %v", err)
 			}
 		},
 		OpenFolder: func(path string) {
-			info, err := os.Stat(path)
-			if err == nil && !info.IsDir() {
-				mygo.Shell.ShowItemInFolder(path)
-				return
-			}
-			_ = mygo.Shell.OpenPath(path)
+			go openPathInExplorer(path)
 		},
 		BrowseDir: func(current string) string {
 			picked, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -216,6 +209,7 @@ func Run() {
 			mygo.RunOnMain(syncTray)
 		},
 	})
+	controller.SetPaneFrameNotify(state.NotifyPaneFrame)
 
 	mygo.App.OnSecondInstance(func(_ []string, _ string) {
 		presentWindow()

@@ -106,8 +106,9 @@ func verifyExecutable(path string) error {
 }
 
 type Capabilities struct {
-	Drawtext bool
-	Encoders []string
+	Drawtext        bool
+	SupportsFPSMode bool
+	Encoders        []string
 }
 
 // BestEncoder picks the preferred hardware H.264 encoder, falling back to libx264.
@@ -128,7 +129,7 @@ var (
 	capCache   = map[string]Capabilities{}
 )
 
-// ProbeCapabilities checks whether drawtext is compiled in and probes local hardware encoders.
+// ProbeCapabilities checks whether drawtext and -fps_mode are compiled in and probes local hardware encoders.
 func ProbeCapabilities(ctx context.Context, ffmpegPath string) Capabilities {
 	if strings.TrimSpace(ffmpegPath) == "" {
 		return Capabilities{Encoders: []string{"libx264"}}
@@ -141,7 +142,8 @@ func ProbeCapabilities(ctx context.Context, ffmpegPath string) Capabilities {
 	capCacheMu.Unlock()
 
 	caps := Capabilities{
-		Drawtext: probeDrawtext(ctx, ffmpegPath),
+		Drawtext:        probeDrawtext(ctx, ffmpegPath),
+		SupportsFPSMode: probeFPSMode(ctx, ffmpegPath),
 	}
 
 	candidates := candidateEncoders(runtime.GOOS)
@@ -188,6 +190,20 @@ func probeDrawtext(ctx context.Context, ffmpegPath string) bool {
 	return bytes.Contains(out, []byte("drawtext"))
 }
 
+func probeFPSMode(ctx context.Context, ffmpegPath string) bool {
+	c, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(c, ffmpegPath,
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04:r=25",
+		"-frames:v", "1",
+		"-fps_mode", "vfr",
+		"-f", "null", "-",
+	)
+	hideCmdWindow(cmd)
+	return cmd.Run() == nil
+}
+
 func listEncoders(ctx context.Context, ffmpegPath string) []string {
 	c, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -210,13 +226,15 @@ func listEncoders(ctx context.Context, ffmpegPath string) []string {
 func probeEncoderWorks(ctx context.Context, ffmpegPath, enc string) bool {
 	c, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	args := []string{
+	encArgs := encoderArgs(enc)
+	args := make([]string, 0, 11+len(encArgs))
+	args = append(args,
 		"-hide_banner", "-loglevel", "error",
 		"-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.04:r=25",
 		"-frames:v", "1",
-		"-c:v", enc,
-		"-f", "null", "-",
-	}
+	)
+	args = append(args, encArgs...)
+	args = append(args, "-f", "null", "-")
 	cmd := exec.CommandContext(c, ffmpegPath, args...)
 	hideCmdWindow(cmd)
 	return cmd.Run() == nil

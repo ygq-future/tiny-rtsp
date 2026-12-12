@@ -164,6 +164,8 @@ func renderSettingsDialog(st *AppState) {
 				st.OpenOutputFolder,
 			)
 
+			renderDataDirRow(st)
+
 			renderSettingRow(func() string { return st.T(i18n.KeyFFmpegStatus) }, func() {
 				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 					ui.Box().Style(
@@ -280,5 +282,43 @@ func renderSettingPathRow(
 				Size:    components.ButtonSizeSM,
 			}).OnClick(onOpen)
 		})
+	})
+}
+
+func renderDataDirRow(st *AppState) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Gap(theme.Spacing.SM),
+		s.Align(s.Center),
+	).Children(func() {
+		ui.Row().Style(s.Gap(theme.Spacing.XS), s.Align(s.Center), s.Shrink(0)).Children(func() {
+			ui.Text(func() string { return st.T(i18n.KeyDataDir) }).Style(
+				s.SingleLine(true),
+				s.FontSize(theme.Typography.SizeBase),
+				s.TextColor(s.Palette.Text),
+			)
+			ui.Box().Style(theme.BadgePill).Children(func() {
+				ui.Text(func() string {
+					if st.Portable {
+						return st.T(i18n.KeyModePortable)
+					}
+					return st.T(i18n.KeyModeStandard)
+				}).Style(s.NoWrap(true))
+			})
+		})
+		ui.Text(st.DataDir).TruncateMiddle().Style(
+			s.SingleLine(true),
+			theme.MonoText,
+			s.FontSize(theme.Typography.SizeXS),
+			s.TextColor(s.Palette.TextMuted),
+			s.Grow(1),
+			s.Shrink(1),
+			s.MinWidth(0),
+			s.TextAlign(s.End),
+		)
+		components.Button(func() string { return st.T(i18n.KeyOpen) }, components.ButtonOptions{
+			Variant: components.ButtonDefault,
+			Size:    components.ButtonSizeSM,
+		}).OnClick(st.OpenDataFolder)
 	})
 }

@@ -9,17 +9,25 @@ import (
 )
 
 const (
-	tsPacketSize    = 188
-	tsSyncByte      = 0x47
-	patPID          = uint16(0x0000)
-	maxSubQueue     = 48
-	maxChunkPackets = 32 // 32 * 188 = 6016 bytes per chunk
+	tsPacketSize     = 188
+	tsSyncByte       = 0x47
+	patPID           = uint16(0x0000)
+	maxSubQueue      = 64
+	maxRecorderQueue = 1024 // ~6 MB bounded buffer so disk/muxer bursts never drop GOP packets
+	maxChunkPackets  = 32   // 32 * 188 = 6016 bytes per chunk
 )
+
+// SubscribeOptions tunes subscriber queue capacity and keyframe alignment.
+type SubscribeOptions struct {
+	QueueSize    int
+	WaitKeyframe bool
+}
 
 // TSSubscriber receives bounded MPEG-TS packet chunks without blocking ingestion.
 type TSSubscriber struct {
-	name string
-	ch   chan []byte
+	name         string
+	ch           chan []byte
+	waitKeyframe bool
 }
 
 // Ch exposes the read-only MPEG-TS chunk channel (closed when unsubscribed or hub closes).
@@ -53,11 +61,21 @@ func NewTSHub() *TSHub {
 	}
 }
 
-// Subscribe attaches a new subscriber and replays cached [PAT, PMT] packets immediately.
+// Subscribe attaches a new subscriber with default queue size and replays cached [PAT, PMT].
 func (h *TSHub) Subscribe(name string) (*TSSubscriber, func()) {
+	return h.SubscribeWithOptions(name, SubscribeOptions{QueueSize: maxSubQueue})
+}
+
+// SubscribeWithOptions attaches a subscriber with custom queue capacity and replays cached [PAT, PMT].
+func (h *TSHub) SubscribeWithOptions(name string, opts SubscribeOptions) (*TSSubscriber, func()) {
+	qSize := opts.QueueSize
+	if qSize <= 0 {
+		qSize = maxSubQueue
+	}
 	sub := &TSSubscriber{
-		name: name,
-		ch:   make(chan []byte, maxSubQueue),
+		name:         name,
+		ch:           make(chan []byte, qSize),
+		waitKeyframe: opts.WaitKeyframe,
 	}
 
 	h.mu.Lock()
@@ -249,6 +267,168 @@ func PipeSubscriber(sub *TSSubscriber, w io.WriteCloser, onWrite func(int)) erro
 		}
 	}
 	return nil
+}
+
+// PipeSubscriberAligned drains sub.Ch() into w, optionally waiting for the first
+// keyframe packet (while preserving latest PAT/PMT) up to fallbackTimeout before writing.
+func PipeSubscriberAligned(sub *TSSubscriber, w io.WriteCloser, waitKeyframe bool, fallbackTimeout time.Duration, onWrite func(int)) error {
+	if w == nil {
+		return nil
+	}
+	if !waitKeyframe && !sub.waitKeyframe {
+		return PipeSubscriber(sub, w, onWrite)
+	}
+	defer func() { _ = w.Close() }()
+
+	if fallbackTimeout <= 0 {
+		fallbackTimeout = 3 * time.Second
+	}
+	timer := time.NewTimer(fallbackTimeout)
+	defer timer.Stop()
+
+	var (
+		patPkt []byte
+		pmtPkt []byte
+		pmtPID uint16
+	)
+
+	waiting := true
+	for waiting {
+		select {
+		case chunk, ok := <-sub.Ch():
+			if !ok {
+				return nil
+			}
+			if len(chunk) == 0 {
+				continue
+			}
+			updatePATPMTFromChunk(chunk, &patPkt, &pmtPkt, &pmtPID)
+			if !containsTSKeyframe(chunk, pmtPID) {
+				continue
+			}
+			waiting = false
+			timer.Stop()
+
+			firstPID := uint16(0xFFFF)
+			if len(chunk) >= tsPacketSize && chunk[0] == tsSyncByte {
+				firstPID = ((uint16(chunk[1]) & 0x1F) << 8) | uint16(chunk[2])
+			}
+			if firstPID != patPID {
+				if err := writePATPMT(w, patPkt, pmtPkt, onWrite); err != nil {
+					return err
+				}
+			}
+			if _, err := w.Write(chunk); err != nil {
+				return err
+			}
+			if onWrite != nil {
+				onWrite(len(chunk))
+			}
+		case <-timer.C:
+			waiting = false
+			if err := writePATPMT(w, patPkt, pmtPkt, onWrite); err != nil {
+				return err
+			}
+		}
+	}
+
+	for chunk := range sub.Ch() {
+		if len(chunk) == 0 {
+			continue
+		}
+		if _, err := w.Write(chunk); err != nil {
+			return err
+		}
+		if onWrite != nil {
+			onWrite(len(chunk))
+		}
+	}
+	return nil
+}
+
+func writePATPMT(w io.Writer, patPkt, pmtPkt []byte, onWrite func(int)) error {
+	if len(patPkt) != tsPacketSize {
+		return nil
+	}
+	buf := make([]byte, 0, tsPacketSize*2)
+	buf = append(buf, patPkt...)
+	if len(pmtPkt) == tsPacketSize {
+		buf = append(buf, pmtPkt...)
+	}
+	if _, err := w.Write(buf); err != nil {
+		return err
+	}
+	if onWrite != nil {
+		onWrite(len(buf))
+	}
+	return nil
+}
+
+func updatePATPMTFromChunk(chunk []byte, patPkt, pmtPkt *[]byte, pmtPID *uint16) {
+	for off := 0; off+tsPacketSize <= len(chunk); off += tsPacketSize {
+		pkt := chunk[off : off+tsPacketSize]
+		if pkt[0] != tsSyncByte {
+			continue
+		}
+		pid := ((uint16(pkt[1]) & 0x1F) << 8) | uint16(pkt[2])
+		if pid == patPID {
+			if len(*patPkt) != tsPacketSize {
+				*patPkt = make([]byte, tsPacketSize)
+			}
+			copy(*patPkt, pkt)
+			if p := parsePMTPIDFromPAT(pkt); p != 0 {
+				*pmtPID = p
+			}
+			continue
+		}
+		if *pmtPID != 0 && pid == *pmtPID {
+			if len(*pmtPkt) != tsPacketSize {
+				*pmtPkt = make([]byte, tsPacketSize)
+			}
+			copy(*pmtPkt, pkt)
+		}
+	}
+}
+
+func containsTSKeyframe(chunk []byte, pmtPID uint16) bool {
+	for off := 0; off+tsPacketSize <= len(chunk); off += tsPacketSize {
+		pkt := chunk[off : off+tsPacketSize]
+		if pkt[0] != tsSyncByte {
+			continue
+		}
+		pid := ((uint16(pkt[1]) & 0x1F) << 8) | uint16(pkt[2])
+		if pid == patPID || (pmtPID != 0 && pid == pmtPID) || pid == 0x1FFF {
+			continue
+		}
+		afc := (pkt[3] >> 4) & 0x03
+		if (afc == 2 || afc == 3) && int(pkt[4]) > 0 && (pkt[5]&0x40) != 0 {
+			return true
+		}
+		if afc != 1 && afc != 3 {
+			continue
+		}
+		pos := 4
+		if afc == 3 {
+			pos += 1 + int(pkt[4])
+		}
+		if pos >= tsPacketSize {
+			continue
+		}
+		payload := pkt[pos:]
+		for i := 0; i+3 < len(payload); i++ {
+			if payload[i] == 0x00 && payload[i+1] == 0x00 && payload[i+2] == 0x01 {
+				b := payload[i+3]
+				if (b & 0x80) == 0 {
+					h264Type := b & 0x1F
+					hevcType := (b >> 1) & 0x3F
+					if h264Type == 5 || h264Type == 7 || hevcType == 19 || hevcType == 20 || hevcType == 21 || hevcType == 32 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func findTSSyncOffset(buf []byte) int {

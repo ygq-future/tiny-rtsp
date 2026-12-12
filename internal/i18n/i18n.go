@@ -26,21 +26,27 @@ const (
 	KeyWinRestore    Key = "win_restore"
 	KeyWinClose      Key = "win_close"
 
-	// Sidebar
-	KeyStreamsHeader Key = "streams_header"
-	KeyStreamsEmpty  Key = "streams_empty"
-	KeyAddStream     Key = "add_stream"
-	KeyDeleteStream  Key = "delete_stream"
-	KeyRecentHeader  Key = "recent_header"
-	KeyRecentEmpty   Key = "recent_empty"
-	KeyOpenFolder    Key = "open_folder"
-	KeyStreamName    Key = "stream_name"
-	KeyStreamURL     Key = "stream_url"
-	KeySave          Key = "save"
-	KeyCancel        Key = "cancel"
-	KeyClose         Key = "close"
+	// Sidebar & Modals
+	KeyStreamsHeader      Key = "streams_header"
+	KeyStreamsEmpty       Key = "streams_empty"
+	KeyAddStream          Key = "add_stream"
+	KeyEditStream         Key = "edit_stream"
+	KeyEditStreamTitle    Key = "edit_stream_title"
+	KeyDeleteStream       Key = "delete_stream"
+	KeyDeleteConfirmTitle Key = "delete_confirm_title"
+	KeyDeleteConfirmBody  Key = "delete_confirm_body"
+	KeyConfirmDelete      Key = "confirm_delete"
+	KeyStreamTransport    Key = "stream_transport"
+	KeyRecentHeader       Key = "recent_header"
+	KeyRecentEmpty        Key = "recent_empty"
+	KeyOpenFolder         Key = "open_folder"
+	KeyStreamName         Key = "stream_name"
+	KeyStreamURL          Key = "stream_url"
+	KeySave               Key = "save"
+	KeyCancel             Key = "cancel"
+	KeyClose              Key = "close"
 
-	// Control Strip & Stage
+	// Control Strip, Stage & Multi-Pane
 	KeyURLPlaceholder     Key = "url_placeholder"
 	KeyConnect            Key = "connect"
 	KeyDisconnect         Key = "disconnect"
@@ -51,6 +57,13 @@ const (
 	KeyStagePausedUser    Key = "stage_paused_user"
 	KeyStageFFmpegMissing Key = "stage_ffmpeg_missing"
 	KeyStageFFmpegHint    Key = "stage_ffmpeg_hint"
+	KeyDropToPlay         Key = "drop_to_play"
+	KeyDropSlotHint       Key = "drop_slot_hint"
+	KeyMaxPanesReached    Key = "max_panes_reached"
+	KeyClosePane          Key = "close_pane"
+	KeyRecPane            Key = "rec_pane"
+	KeyStopRecPane        Key = "stop_rec_pane"
+	KeyRenameDirFailed    Key = "rename_dir_failed"
 
 	// Transport & REC Deck
 	KeyPlayPreview   Key = "play_preview"
@@ -60,6 +73,8 @@ const (
 	KeySnapshot      Key = "snapshot"
 	KeyStartRec      Key = "start_rec"
 	KeyStopRec       Key = "stop_rec"
+	KeyRecAll        Key = "rec_all"
+	KeyStopRecAll    Key = "stop_rec_all"
 	KeySnapshotSaved Key = "snapshot_saved"
 
 	// Settings Dialog
@@ -68,6 +83,9 @@ const (
 	KeySecPerformance     Key = "sec_performance"
 	KeySecRecording       Key = "sec_recording"
 	KeySecStorageEngine   Key = "sec_storage_engine"
+	KeyDataDir            Key = "data_dir"
+	KeyModePortable       Key = "mode_portable"
+	KeyModeStandard       Key = "mode_standard"
 	KeyOutputDir          Key = "output_dir"
 	KeyBrowse             Key = "browse"
 	KeyOpen               Key = "open"
@@ -131,7 +149,13 @@ var zh = map[Key]string{
 	KeyStreamsHeader:      "流列表",
 	KeyStreamsEmpty:       "暂无预设，点击 + 保存当前地址",
 	KeyAddStream:          "添加 RTSP 流",
+	KeyEditStream:         "编辑",
+	KeyEditStreamTitle:    "编辑 RTSP 流",
 	KeyDeleteStream:       "删除",
+	KeyDeleteConfirmTitle: "确认删除流",
+	KeyDeleteConfirmBody:  "确定要删除流“%s”吗？已录制的视频文件不会被删除。",
+	KeyConfirmDelete:      "确认删除",
+	KeyStreamTransport:    "传输协议",
 	KeyRecentHeader:       "最近录制",
 	KeyRecentEmpty:        "暂无录制文件",
 	KeyOpenFolder:         "打开目录",
@@ -143,13 +167,20 @@ var zh = map[Key]string{
 	KeyURLPlaceholder:     "输入 rtsp://user:pass@host:554/stream ...",
 	KeyConnect:            "连接",
 	KeyDisconnect:         "断开",
-	KeyStageEmptyTitle:    "输入 RTSP 流地址并连接",
-	KeyStageEmptyHint:     "支持 24×7 低内存后台录制，支持画面实时叠加时间戳",
+	KeyStageEmptyTitle:    "输入 RTSP 流地址并连接，或拖拽左侧流到此区域",
+	KeyStageEmptyHint:     "支持多画面同步预览与 24×7 低内存后台录制，实时叠加时间戳",
 	KeyStageConnecting:    "正在建立 RTSP 流连接…",
 	KeyStagePausedBg:      "窗口已最小化至后台，预览已自动释放内存",
 	KeyStagePausedUser:    "实时预览已暂停（后台录制不受影响）",
 	KeyStageFFmpegMissing: "未检测到 FFmpeg",
 	KeyStageFFmpegHint:    "请安装 ffmpeg 并加入 PATH 或置于程序同级 bin 目录",
+	KeyDropToPlay:         "释放以加入多画面播放",
+	KeyDropSlotHint:       "拖拽左侧流到此处添加",
+	KeyMaxPanesReached:    "最多同时播放 4 路 RTSP 流",
+	KeyClosePane:          "关闭此画面",
+	KeyRecPane:            "录制此画面",
+	KeyStopRecPane:        "停止录制此画面",
+	KeyRenameDirFailed:    "录制目录重命名失败",
 	KeyPlayPreview:        "恢复预览",
 	KeyPausePreview:       "暂停预览",
 	KeyMute:               "静音",
@@ -157,16 +188,21 @@ var zh = map[Key]string{
 	KeySnapshot:           "截图",
 	KeyStartRec:           "录制 REC",
 	KeyStopRec:            "停止录制",
+	KeyRecAll:             "全部录制",
+	KeyStopRecAll:         "全部停止",
 	KeySnapshotSaved:      "已保存截图",
 	KeySettingsTitle:      "设置",
 	KeySecAppearance:      "外观",
 	KeySecPerformance:     "后台与性能",
 	KeySecRecording:       "录制与时间戳",
 	KeySecStorageEngine:   "存储与引擎",
+	KeyDataDir:            "数据目录",
+	KeyModePortable:       "便携版",
+	KeyModeStandard:       "标准版",
 	KeyOutputDir:          "录制目录",
 	KeyBrowse:             "浏览…",
 	KeyOpen:               "打开",
-	KeyTimestampEnabled:   "录制带时间戳",
+	KeyTimestampEnabled:   "画面时间戳",
 	KeyTimestampMode:      "时间戳模式",
 	KeyModeBurnIn:         "画面烧录",
 	KeyModeCopySRT:        "无损 SRT",
@@ -224,7 +260,13 @@ var en = map[Key]string{
 	KeyStreamsHeader:      "STREAMS",
 	KeyStreamsEmpty:       "No presets yet. Click + to save.",
 	KeyAddStream:          "Add RTSP Stream",
+	KeyEditStream:         "Edit",
+	KeyEditStreamTitle:    "Edit RTSP Stream",
 	KeyDeleteStream:       "Delete",
+	KeyDeleteConfirmTitle: "Delete Stream",
+	KeyDeleteConfirmBody:  "Delete stream \"%s\"? Existing recordings will not be deleted.",
+	KeyConfirmDelete:      "Delete",
+	KeyStreamTransport:    "Transport",
 	KeyRecentHeader:       "RECENT RECORDINGS",
 	KeyRecentEmpty:        "No recordings yet",
 	KeyOpenFolder:         "Open Folder",
@@ -236,13 +278,20 @@ var en = map[Key]string{
 	KeyURLPlaceholder:     "rtsp://user:pass@host:554/stream",
 	KeyConnect:            "Connect",
 	KeyDisconnect:         "Disconnect",
-	KeyStageEmptyTitle:    "Enter an RTSP URL to begin",
-	KeyStageEmptyHint:     "Ultra-low-memory 24/7 background recording with timestamp overlay",
+	KeyStageEmptyTitle:    "Enter an RTSP URL or drag a stream here",
+	KeyStageEmptyHint:     "Multi-view live preview & ultra-low-memory 24/7 background recording",
 	KeyStageConnecting:    "Connecting to RTSP stream…",
 	KeyStagePausedBg:      "Running in background tray — preview decoder released",
 	KeyStagePausedUser:    "Preview paused (recording continues unaffected)",
 	KeyStageFFmpegMissing: "FFmpeg not found",
 	KeyStageFFmpegHint:    "Install ffmpeg in PATH or place it in ./bin next to the binary",
+	KeyDropToPlay:         "Drop to add stream to view",
+	KeyDropSlotHint:       "Drag a stream here",
+	KeyMaxPanesReached:    "Maximum 4 concurrent RTSP streams",
+	KeyClosePane:          "Close view",
+	KeyRecPane:            "Record view",
+	KeyStopRecPane:        "Stop recording view",
+	KeyRenameDirFailed:    "Failed to rename recording folder",
 	KeyPlayPreview:        "Resume Preview",
 	KeyPausePreview:       "Pause Preview",
 	KeyMute:               "Mute",
@@ -250,12 +299,17 @@ var en = map[Key]string{
 	KeySnapshot:           "Snapshot",
 	KeyStartRec:           "REC",
 	KeyStopRec:            "STOP REC",
+	KeyRecAll:             "REC All",
+	KeyStopRecAll:         "Stop All",
 	KeySnapshotSaved:      "Snapshot saved",
 	KeySettingsTitle:      "Settings",
 	KeySecAppearance:      "Appearance",
 	KeySecPerformance:     "Background & Memory",
 	KeySecRecording:       "Recording & Timestamp",
 	KeySecStorageEngine:   "Storage & Engine",
+	KeyDataDir:            "Data Directory",
+	KeyModePortable:       "Portable",
+	KeyModeStandard:       "Standard",
 	KeyOutputDir:          "Output Directory",
 	KeyBrowse:             "Browse…",
 	KeyOpen:               "Open",

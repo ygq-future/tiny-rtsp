@@ -9,6 +9,10 @@ import (
 
 const appDirName = "tiny-rtsp"
 
+// BuildMode identifies packaging flavor ("standard" vs "portable") and can be
+// overridden at link time via -ldflags "-X tiny-rtsp/internal/app.BuildMode=portable".
+var BuildMode = "standard"
+
 // Paths holds resolved configuration, log, binary, and default recording directories.
 type Paths struct {
 	ExeDir       string
@@ -20,21 +24,23 @@ type Paths struct {
 	Portable     bool
 }
 
-// ResolvePaths locates data and recording directories, honoring portable mode
-// when an empty "portable" file sits beside the executable.
+// ResolvePaths locates data and recording directories using the current executable
+// directory and linked BuildMode.
 func ResolvePaths() Paths {
 	exePath, _ := os.Executable()
 	exeDir := filepath.Dir(exePath)
 	if exeDir == "" || exeDir == "." {
 		exeDir, _ = os.Getwd()
 	}
+	return ResolvePathsFor(exeDir, BuildMode)
+}
 
-	portable := false
-	if exeDir != "" {
-		if info, err := os.Stat(filepath.Join(exeDir, "portable")); err == nil && !info.IsDir() {
-			portable = true
-		}
-	}
+// ResolvePathsFor resolves configuration, log, binary, and recording paths for a given
+// executable directory and buildMode ("standard" or "portable").
+// Portable mode activates when buildMode == "portable" OR a "portable" / "portable.txt"
+// marker file sits beside the executable.
+func ResolvePathsFor(exeDir, buildMode string) Paths {
+	portable := strings.EqualFold(strings.TrimSpace(buildMode), "portable") || hasPortableMarker(exeDir)
 
 	var dataDir string
 	if portable {
@@ -62,6 +68,18 @@ func ResolvePaths() Paths {
 		Recordings:   recordingsDir,
 		Portable:     portable,
 	}
+}
+
+func hasPortableMarker(exeDir string) bool {
+	if strings.TrimSpace(exeDir) == "" {
+		return false
+	}
+	for _, name := range []string{"portable", "portable.txt"} {
+		if info, err := os.Stat(filepath.Join(exeDir, name)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultRecordingsDir(portable bool, dataDir string) string {

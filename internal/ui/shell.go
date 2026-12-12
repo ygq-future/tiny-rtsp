@@ -95,6 +95,7 @@ func ShellView(st *AppState) func() {
 		})
 
 		renderSettingsDialog(st)
-		renderAddStreamDialog(st)
+		renderStreamModal(st)
+		renderDeleteConfirmDialog(st)
 	}
 }

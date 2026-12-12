@@ -20,7 +20,10 @@ import (
 	"time"
 )
 
-const appName = "tiny-rtsp"
+const (
+	appName    = "tiny-rtsp"
+	binaryName = "TinyRTSP"
+)
 
 var (
 	semverRe             = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
@@ -133,7 +136,7 @@ func validateVersionParity(canonical, releaseTag string) error {
 }
 
 func binaryPath(root string) string {
-	name := appName
+	name := binaryName
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
@@ -173,8 +176,15 @@ func collectGoFiles(root string) ([]string, error) {
 }
 
 func execCaptured(root string, name string, args ...string) (string, error) {
+	return execCapturedWithEnv(root, nil, name, args...)
+}
+
+func execCapturedWithEnv(root string, extraEnv []string, name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
 	cmd.Dir = root
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -363,25 +373,36 @@ func cmdTest(root string, verbose bool) error {
 	return nil
 }
 
-func buildLDFlags(ver, goos string) string {
-	base := fmt.Sprintf("-s -w -X tiny-rtsp/internal/app.Version=%s", ver)
+func buildLDFlags(ver, goos, buildMode string) string {
+	mode := strings.TrimSpace(buildMode)
+	if mode == "" {
+		mode = "standard"
+	}
+	base := fmt.Sprintf("-s -w -X tiny-rtsp/internal/app.Version=%s -X tiny-rtsp/internal/app.BuildMode=%s", ver, mode)
 	if goos == "windows" {
 		return "-H=windowsgui " + base
 	}
 	return base
 }
 
-func cmdBuild(root string, verbose bool) error {
-	ver, err := readVersion(root)
-	if err != nil {
-		return err
+func targetOSArch() (goos, goarch string) {
+	goos = strings.TrimSpace(os.Getenv("TARGET_GOOS"))
+	if goos == "" {
+		goos = runtime.GOOS
 	}
-	binOut := binaryPath(root)
-	if err := os.MkdirAll(filepath.Dir(binOut), 0o755); err != nil {
+	goarch = strings.TrimSpace(os.Getenv("TARGET_GOARCH"))
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+	return goos, goarch
+}
+
+func buildBinaryFor(root, ver, goos, goarch, buildMode, outPath string, verbose bool) error {
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return err
 	}
 	// Ensure the Windows .syso icon resource exists before building windows/amd64.
-	if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
+	if goos == "windows" && goarch == "amd64" {
 		sysoPath := filepath.Join(root, "cmd", appName, "rsrc_windows_amd64.syso")
 		if _, err := os.Stat(sysoPath); err != nil {
 			if err := cmdIcons(root); err != nil {
@@ -389,8 +410,13 @@ func cmdBuild(root string, verbose bool) error {
 			}
 		}
 	}
-	ldflags := buildLDFlags(ver, runtime.GOOS)
-	out, err := execCaptured(root, "go", "build", "-tags", "mygo_nowebview", "-ldflags", ldflags, "-o", binOut, "./cmd/"+appName)
+	ldflags := buildLDFlags(ver, goos, buildMode)
+	extraEnv := []string{
+		"GOOS=" + goos,
+		"GOARCH=" + goarch,
+		"CGO_ENABLED=0",
+	}
+	out, err := execCapturedWithEnv(root, extraEnv, "go", "build", "-tags", "mygo_nowebview", "-ldflags", ldflags, "-o", outPath, "./cmd/"+appName)
 	if err != nil {
 		fmt.Fprint(os.Stderr, out)
 		return err
@@ -398,10 +424,18 @@ func cmdBuild(root string, verbose bool) error {
 	if verbose && out != "" {
 		fmt.Print(out)
 	}
-	if _, err := os.Stat(binOut); err != nil {
+	if _, err := os.Stat(outPath); err != nil {
 		return fmt.Errorf("expected build artifact missing: %w", err)
 	}
 	return nil
+}
+
+func cmdBuild(root string, verbose bool) error {
+	ver, err := readVersion(root)
+	if err != nil {
+		return err
+	}
+	return buildBinaryFor(root, ver, runtime.GOOS, runtime.GOARCH, "standard", binaryPath(root), verbose)
 }
 
 func stageVersion(root string, verbose bool) error {
@@ -439,25 +473,49 @@ func cmdPack(root string) error {
 	if err != nil {
 		return err
 	}
-	if err := cmdBuild(root, false); err != nil {
-		return err
-	}
+	goos, goarch := targetOSArch()
 	distDir := filepath.Join(root, "out", "dist")
 	if err := os.MkdirAll(distDir, 0o755); err != nil {
 		return err
 	}
 
-	srcPath := binaryPath(root)
-	ext := filepath.Ext(srcPath)
-	standaloneName := fmt.Sprintf("TinyRTSP-v%s-%s-%s%s", ver, runtime.GOOS, runtime.GOARCH, ext)
+	ext := ""
+	if goos == "windows" {
+		ext = ".exe"
+	}
+
+	standaloneName := fmt.Sprintf("%s-v%s-%s-%s%s", binaryName, ver, goos, goarch, ext)
 	standalonePath := filepath.Join(distDir, standaloneName)
-	if err := copyFile(srcPath, standalonePath); err != nil {
+	if err := buildBinaryFor(root, ver, goos, goarch, "standard", standalonePath, false); err != nil {
+		return err
+	}
+	if goos == runtime.GOOS && goarch == runtime.GOARCH {
+		if err := os.MkdirAll(filepath.Dir(binaryPath(root)), 0o755); err != nil {
+			return err
+		}
+		if err := copyFile(standalonePath, binaryPath(root)); err != nil {
+			return err
+		}
+	}
+
+	binDir := filepath.Join(root, "out", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return err
+	}
+	stagingDir, err := os.MkdirTemp(binDir, ".portable-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
+
+	portableBinPath := filepath.Join(stagingDir, binaryName+ext)
+	if err := buildBinaryFor(root, ver, goos, goarch, "portable", portableBinPath, false); err != nil {
 		return err
 	}
 
-	portableName := fmt.Sprintf("TinyRTSP-v%s-%s-%s-portable.zip", ver, runtime.GOOS, runtime.GOARCH)
+	portableName := fmt.Sprintf("%s-v%s-%s-%s-portable.zip", binaryName, ver, goos, goarch)
 	portablePath := filepath.Join(distDir, portableName)
-	if err := writePortableZip(portablePath, srcPath); err != nil {
+	if err := writePortableZip(portablePath, portableBinPath); err != nil {
 		return err
 	}
 
@@ -506,7 +564,11 @@ func copyFile(src, dst string) error {
 		_ = in.Close()
 	}()
 
-	out, err := os.Create(dst)
+	mode := os.FileMode(0o644)
+	if info, err := in.Stat(); err == nil {
+		mode = info.Mode().Perm()
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
 		return err
 	}

@@ -39,16 +39,16 @@ type IngestConfig struct {
 	RecordAudio bool
 }
 
-// buildIngestArgs constructs single-connection, zero-reencode video remux args into MPEG-TS.
+// buildIngestArgs constructs single-connection, zero-reencode video remux args into MPEG-TS
+// while preserving original PTS/DTS cadence and keeping audio synced across RTSP gaps.
 func buildIngestArgs(cfg IngestConfig) []string {
 	args := []string{
 		"-hide_banner",
 		"-loglevel", "error",
 		"-nostdin",
-		"-fflags", "+nobuffer+discardcorrupt+genpts",
-		"-flags", "low_delay",
-		"-probesize", "500000",
-		"-analyzeduration", "500000",
+		"-fflags", "+discardcorrupt",
+		"-probesize", "2000000",
+		"-analyzeduration", "2000000",
 	}
 
 	lower := strings.ToLower(strings.TrimSpace(cfg.URL))
@@ -60,6 +60,7 @@ func buildIngestArgs(cfg IngestConfig) []string {
 		args = append(args,
 			"-rtsp_transport", string(tr),
 			"-timeout", "10000000", // 10s I/O timeout in microseconds
+			"-max_delay", "500000",
 		)
 	}
 
@@ -72,6 +73,7 @@ func buildIngestArgs(cfg IngestConfig) []string {
 	if cfg.RecordAudio {
 		args = append(args,
 			"-map", "0:a:0?",
+			"-af", "aresample=async=1:min_hard_comp=0.100000",
 			"-c:a", "aac",
 			"-ar", "48000",
 			"-ac", "2",
@@ -82,6 +84,8 @@ func buildIngestArgs(cfg IngestConfig) []string {
 	}
 
 	args = append(args,
+		"-avoid_negative_ts", "make_zero",
+		"-max_interleave_delta", "0",
 		"-mpegts_flags", "+resend_headers",
 		"-f", "mpegts",
 		"pipe:1",
@@ -180,6 +184,12 @@ func (r *IngestRunner) Stop() {
 	if done != nil {
 		<-done
 	}
+}
+
+func (r *IngestRunner) Active() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cancel != nil
 }
 
 func (r *IngestRunner) Snapshot() (state ConnState, lastErr string, reconnects int) {

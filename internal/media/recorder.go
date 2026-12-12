@@ -1,20 +1,28 @@
 package media
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
 	"tiny-rtsp/internal/applog"
 	"tiny-rtsp/internal/settings"
 )
+
+const stagingMKVSuffix = ".recording.mkv"
 
 type RecordingFile struct {
 	Name    string
@@ -41,18 +49,28 @@ type RecordConfig struct {
 	FontFile          string
 }
 
+type recordPlan struct {
+	args      []string
+	livePath  string
+	finalPath string
+	segmented bool
+}
+
 type RecorderRunner struct {
 	hub    *TSHub
 	logger *applog.Logger
 
-	mu         sync.Mutex
-	cancel     context.CancelFunc
-	done       chan struct{}
-	active     bool
-	startedAt  time.Time
-	cfg        RecordConfig
-	singlePath string
-	lastError  string
+	mu             sync.Mutex
+	cancel         context.CancelFunc
+	done           chan struct{}
+	active         bool
+	startedAt      time.Time
+	cfg            RecordConfig
+	singleLivePath string
+	singleFinal    string
+	completedBytes int64
+	lastError      string
+	progressBytes  atomic.Int64
 }
 
 func NewRecorderRunner(hub *TSHub, logger *applog.Logger) *RecorderRunner {
@@ -62,26 +80,167 @@ func NewRecorderRunner(hub *TSHub, logger *applog.Logger) *RecorderRunner {
 	}
 }
 
+// SanitizeStreamName produces a Windows-safe, Unicode-preserving folder/file prefix.
 func SanitizeStreamName(name string) string {
 	var b strings.Builder
+	lastUnderscore := false
+	runeCount := 0
 	for _, r := range strings.TrimSpace(name) {
-		switch {
-		case r <= 127 && (unicode.IsLetter(r) || unicode.IsDigit(r)):
-			b.WriteRune(r)
-		case r == '-' || r == '_':
-			b.WriteRune(r)
-		case unicode.IsSpace(r) || r == '/' || r == ':' || r == '.':
-			b.WriteByte('_')
-		}
-		if b.Len() >= 32 {
+		if runeCount >= 64 {
 			break
 		}
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			b.WriteRune(r)
+			lastUnderscore = false
+			runeCount++
+		case r == '-' || r == '_':
+			if r == '_' {
+				if lastUnderscore {
+					continue
+				}
+				lastUnderscore = true
+			} else {
+				lastUnderscore = false
+			}
+			b.WriteRune(r)
+			runeCount++
+		case unicode.IsSpace(r) || strings.ContainsRune(`/\:*?"<>|.`, r):
+			if !lastUnderscore && b.Len() > 0 {
+				b.WriteByte('_')
+				lastUnderscore = true
+				runeCount++
+			}
+		}
 	}
-	res := strings.Trim(b.String(), "_-")
+	res := strings.Trim(b.String(), "_-. ")
 	if res == "" {
 		return "stream"
 	}
+	if isWindowsReservedName(res) {
+		res = "_" + res
+	}
 	return res
+}
+
+func isWindowsReservedName(s string) bool {
+	upper := strings.ToUpper(s)
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+// StreamRecordDir returns <outputDir>/<sanitizedStreamName>.
+func StreamRecordDir(outputDir, streamName string) string {
+	return filepath.Join(outputDir, SanitizeStreamName(streamName))
+}
+
+// DateRecordDir returns <outputDir>/<sanitizedStreamName>/<YYYY-MM-DD>.
+func DateRecordDir(outputDir, streamName string, t time.Time) string {
+	return filepath.Join(StreamRecordDir(outputDir, streamName), t.Format("2006-01-02"))
+}
+
+// RenameStreamRecordDir renames (or merges) an existing stream's recording directory
+// when the user edits the stream name.
+func RenameStreamRecordDir(outputDir, oldName, newName string) error {
+	if strings.TrimSpace(outputDir) == "" {
+		return nil
+	}
+	oldSafe := SanitizeStreamName(oldName)
+	newSafe := SanitizeStreamName(newName)
+	if oldSafe == newSafe {
+		return nil
+	}
+	oldDir := filepath.Join(outputDir, oldSafe)
+	newDir := filepath.Join(outputDir, newSafe)
+
+	info, err := os.Stat(oldDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+
+	if _, err := os.Stat(newDir); err != nil {
+		if os.IsNotExist(err) {
+			return os.Rename(oldDir, newDir)
+		}
+		return err
+	}
+
+	if err := mergeDirectoryTree(oldDir, newDir); err != nil {
+		return err
+	}
+	removeEmptyDirs(oldDir, outputDir)
+	return nil
+}
+
+func mergeDirectoryTree(srcRoot, dstRoot string) error {
+	return filepath.WalkDir(srcRoot, func(srcPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcRoot, srcPath)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		dstPath := filepath.Join(dstRoot, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dstPath, 0o755)
+		}
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+			return err
+		}
+		if _, err := os.Stat(dstPath); err == nil {
+			// Destination exists; avoid clobbering existing recordings.
+			return nil
+		}
+		return moveFileSafe(srcPath, dstPath)
+	})
+}
+
+func moveFileSafe(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	tmp := dst + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = in.Close()
+	return os.Remove(src)
 }
 
 func recordingExt(c settings.Container) string {
@@ -91,19 +250,20 @@ func recordingExt(c settings.Container) string {
 	return "mp4"
 }
 
-// buildRecordArgs builds FFmpeg arguments for single or segmented crash-safe recording,
-// returning both the FFmpeg argument list and the target single file path (empty when segmented).
-func buildRecordArgs(cfg RecordConfig, now time.Time) (args []string, singleTarget string, isSegmented bool) {
+// buildRecordPlan constructs FFmpeg arguments for compact, seekable, crash-safe recording
+// organized into <OutputDir>/<SanitizedStreamName>/<YYYY-MM-DD>/.
+func buildRecordPlan(cfg RecordConfig, now time.Time) recordPlan {
 	safeName := SanitizeStreamName(cfg.StreamName)
 	ext := recordingExt(cfg.Container)
 
-	args = []string{
+	args := []string{
 		"-hide_banner",
 		"-loglevel", "error",
 		"-nostdin",
-		"-fflags", "+genpts+discardcorrupt",
-		"-probesize", "500000",
-		"-analyzeduration", "500000",
+		"-progress", "pipe:1",
+		"-fflags", "+discardcorrupt",
+		"-probesize", "2000000",
+		"-analyzeduration", "2000000",
 		"-f", "mpegts",
 		"-i", "pipe:0",
 		"-map", "0:v:0",
@@ -128,74 +288,122 @@ func buildRecordArgs(cfg RecordConfig, now time.Time) (args []string, singleTarg
 			Position: cfg.TimestampPosition,
 		})
 		args = append(args, "-vf", vf, "-pix_fmt", "yuv420p")
+		if cfg.Caps.SupportsFPSMode {
+			args = append(args, "-fps_mode", "vfr")
+		} else {
+			args = append(args, "-vsync", "vfr")
+		}
 
 		enc := cfg.Caps.BestEncoder(cfg.Encoder == settings.EncoderLibx264)
 		args = append(args, encoderArgs(enc)...)
 	} else {
 		args = append(args, "-c:v", "copy")
+		if cfg.Caps.SupportsFPSMode {
+			args = append(args, "-fps_mode", "passthrough")
+		} else {
+			args = append(args, "-vsync", "passthrough")
+		}
 	}
 
 	if cfg.RecordAudio {
 		args = append(args, "-c:a", "copy")
-		if cfg.Container == settings.ContainerMP4 {
-			args = append(args, "-bsf:a", "aac_adtstoasc")
-		}
 	}
 
+	args = append(args,
+		"-avoid_negative_ts", "make_zero",
+		"-max_muxing_queue_size", "1024",
+	)
+
+	streamDir := StreamRecordDir(cfg.OutputDir, cfg.StreamName)
+	dateDir := DateRecordDir(cfg.OutputDir, cfg.StreamName, now)
+
+	// Record live into crash-safe Matroska (directly for .mkv, or .recording.mkv staging for .mp4),
+	// then remux completed MP4 files with -movflags +faststart so moov sits up front for instant seek.
 	if cfg.SegmentMinutes > 0 {
 		segSec := cfg.SegmentMinutes * 60
-		pattern := filepath.Join(cfg.OutputDir, fmt.Sprintf("%s_%%Y-%%m-%%d_%%H-%%M-%%S.%s", safeName, ext))
+		segExt := "mkv"
+		if cfg.Container == settings.ContainerMP4 {
+			segExt = "recording.mkv"
+		}
+		pattern := filepath.Join(streamDir, "%Y-%m-%d", fmt.Sprintf("%s_%%Y-%%m-%%d_%%H-%%M-%%S.%s", safeName, segExt))
 		args = append(args,
 			"-f", "segment",
 			"-segment_time", fmt.Sprintf("%d", segSec),
 			"-segment_atclocktime", "1",
 			"-reset_timestamps", "1",
 			"-strftime", "1",
+			"-segment_format", "matroska",
+			pattern,
 		)
-		if cfg.Container == settings.ContainerMKV {
-			args = append(args, "-segment_format", "matroska")
-		} else {
-			args = append(args,
-				"-segment_format", "mp4",
-				"-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof",
-			)
+		return recordPlan{
+			args:      args,
+			segmented: true,
 		}
-		args = append(args, pattern)
-		return args, "", true
 	}
 
-	outPath := filepath.Join(cfg.OutputDir, fmt.Sprintf("%s_%s.%s", safeName, now.Format("2006-01-02_15-04-05"), ext))
-	if cfg.Container == settings.ContainerMKV {
-		args = append(args, "-f", "matroska", outPath)
-	} else {
-		args = append(args,
-			"-movflags", "+frag_keyframe+empty_moov+default_base_moof",
-			"-f", "mp4",
-			outPath,
-		)
+	stem := fmt.Sprintf("%s_%s", safeName, now.Format("2006-01-02_15-04-05"))
+	finalPath := filepath.Join(dateDir, stem+"."+ext)
+	livePath := finalPath
+	if cfg.Container == settings.ContainerMP4 {
+		livePath = filepath.Join(dateDir, stem+stagingMKVSuffix)
 	}
-	return args, outPath, false
+	args = append(args, "-f", "matroska", livePath)
+	return recordPlan{
+		args:      args,
+		livePath:  livePath,
+		finalPath: finalPath,
+		segmented: false,
+	}
 }
 
 func encoderArgs(enc string) []string {
 	switch enc {
 	case "h264_nvenc":
-		return []string{"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-zerolatency", "1", "-g", "50"}
+		return []string{
+			"-c:v", "h264_nvenc",
+			"-preset", "p4",
+			"-rc", "vbr",
+			"-cq", "28",
+			"-b:v", "0",
+			"-maxrate", "1500k",
+			"-bufsize", "3000k",
+			"-g", "50",
+		}
 	case "h264_qsv":
-		return []string{"-c:v", "h264_qsv", "-preset", "veryfast", "-look_ahead", "0", "-g", "50"}
+		return []string{
+			"-c:v", "h264_qsv",
+			"-preset", "medium",
+			"-global_quality", "27",
+			"-look_ahead", "0",
+			"-g", "50",
+		}
 	case "h264_amf":
-		return []string{"-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-g", "50"}
+		return []string{
+			"-c:v", "h264_amf",
+			"-quality", "balanced",
+			"-rc", "cqp",
+			"-qp_i", "26",
+			"-qp_p", "28",
+			"-g", "50",
+		}
 	case "h264_videotoolbox":
-		return []string{"-c:v", "h264_videotoolbox", "-realtime", "1", "-g", "50"}
+		return []string{
+			"-c:v", "h264_videotoolbox",
+			"-q:v", "55",
+			"-realtime", "1",
+			"-g", "50",
+		}
 	case "libx264":
 		return []string{
 			"-c:v", "libx264",
-			"-preset", "ultrafast",
-			"-tune", "zerolatency",
-			"-crf", "23",
+			"-preset", "veryfast",
+			"-crf", "27",
+			"-maxrate", "1500k",
+			"-bufsize", "3000k",
 			"-g", "50",
+			"-keyint_min", "25",
+			"-sc_threshold", "0",
 			"-threads", "2",
-			"-x264-params", "sync-lookahead=0:rc-lookahead=0:bframes=0:ref=1:threads=2",
 		}
 	default:
 		return []string{"-c:v", enc, "-g", "50"}
@@ -207,7 +415,8 @@ func (r *RecorderRunner) Start(cfg RecordConfig) error {
 	if cfg.FFmpegPath == "" {
 		return fmt.Errorf("ffmpeg binary not configured")
 	}
-	if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
+	now := time.Now()
+	if err := os.MkdirAll(DateRecordDir(cfg.OutputDir, cfg.StreamName, now), 0o755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
 
@@ -218,11 +427,14 @@ func (r *RecorderRunner) Start(cfg RecordConfig) error {
 	r.cancel = cancel
 	r.done = done
 	r.active = true
-	r.startedAt = time.Now()
+	r.startedAt = now
 	r.cfg = cfg
-	r.singlePath = ""
+	r.singleLivePath = ""
+	r.singleFinal = ""
+	r.completedBytes = 0
 	r.lastError = ""
 	r.mu.Unlock()
+	r.progressBytes.Store(0)
 
 	go r.runLoop(ctx, done, cfg)
 	return nil
@@ -256,7 +468,9 @@ func (r *RecorderRunner) Stats() (active bool, elapsed time.Duration, fileBytes 
 	active = r.active
 	startedAt := r.startedAt
 	cfg := r.cfg
-	singlePath := r.singlePath
+	singleLive := r.singleLivePath
+	singleFinal := r.singleFinal
+	completedBytes := r.completedBytes
 	lastErr = r.lastError
 	r.mu.Unlock()
 
@@ -265,17 +479,26 @@ func (r *RecorderRunner) Stats() (active bool, elapsed time.Duration, fileBytes 
 	}
 	elapsed = time.Since(startedAt)
 
-	if singlePath != "" {
-		if info, err := os.Stat(singlePath); err == nil {
-			fileBytes = info.Size()
-			filePath = singlePath
+	pb := r.progressBytes.Load()
+	if singleLive != "" {
+		liveSz := int64(0)
+		if sz, ok := liveFileSize(singleLive); ok {
+			liveSz = sz
+			filePath = singleLive
+		} else if singleFinal != "" {
+			if sz, ok := liveFileSize(singleFinal); ok {
+				liveSz = sz
+				filePath = singleFinal
+			}
 		}
-	} else if cfg.OutputDir != "" {
-		if newest, ok := latestMatchingRecording(cfg.OutputDir, SanitizeStreamName(cfg.StreamName), startedAt.Add(-2*time.Second)); ok {
-			fileBytes = newest.Size
-			filePath = newest.Path
-		}
+		fileBytes = completedBytes + max(pb, liveSz)
+		return active, elapsed, fileBytes, filePath, lastErr
 	}
+
+	streamDir := StreamRecordDir(cfg.OutputDir, cfg.StreamName)
+	sessionBytes, newestPath := sessionRecordedBytes(streamDir, SanitizeStreamName(cfg.StreamName), startedAt.Add(-2*time.Second))
+	filePath = newestPath
+	fileBytes = max(sessionBytes, completedBytes+pb)
 	return active, elapsed, fileBytes, filePath, lastErr
 }
 
@@ -288,7 +511,14 @@ func (r *RecorderRunner) runLoop(ctx context.Context, done chan struct{}, cfg Re
 			return
 		}
 		stderrRing.Reset()
+		r.progressBytes.Store(0)
 		err := r.runOnce(ctx, cfg, stderrRing)
+		if pb := r.progressBytes.Load(); pb > 0 {
+			r.mu.Lock()
+			r.completedBytes += pb
+			r.mu.Unlock()
+			r.progressBytes.Store(0)
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -320,13 +550,20 @@ func (r *RecorderRunner) runLoop(ctx context.Context, done chan struct{}, cfg Re
 }
 
 func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRing *ringStderr) error {
-	sub, unsub := r.hub.Subscribe("recorder")
+	sub, unsub := r.hub.SubscribeWithOptions("recorder", SubscribeOptions{
+		QueueSize:    maxRecorderQueue,
+		WaitKeyframe: true,
+	})
 	defer unsub()
 
 	now := time.Now()
-	args, singleTarget, isSegmented := buildRecordArgs(cfg, now)
+	if err := os.MkdirAll(DateRecordDir(cfg.OutputDir, cfg.StreamName, now), 0o755); err != nil {
+		return err
+	}
+	plan := buildRecordPlan(cfg, now)
 	r.mu.Lock()
-	r.singlePath = singleTarget
+	r.singleLivePath = plan.livePath
+	r.singleFinal = plan.finalPath
 	r.mu.Unlock()
 
 	// Do NOT pass ctx directly to CommandContext so we can gracefully flush stdin on Stop().
@@ -334,7 +571,7 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 	procCtx, procCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer procCancel()
 
-	cmd := exec.CommandContext(procCtx, cfg.FFmpegPath, args...)
+	cmd := exec.CommandContext(procCtx, cfg.FFmpegPath, plan.args...)
 	configureBackgroundCmd(cmd)
 	cmd.Stderr = stderrRing
 
@@ -342,42 +579,89 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 	if err != nil {
 		return err
 	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		_ = stdout.Close()
 		return err
 	}
 
 	if r.logger != nil {
 		r.logger.Infof("recorder started (burnIn=%v segmented=%v dir=%s)",
 			cfg.TimestampEnabled && cfg.TimestampMode == settings.TimestampBurnIn,
-			isSegmented,
-			cfg.OutputDir,
+			plan.segmented,
+			StreamRecordDir(cfg.OutputDir, cfg.StreamName),
 		)
 	}
 
+	// Read FFmpeg -progress output to track live written byte count accurately.
+	var progWG sync.WaitGroup
+	progWG.Go(func() {
+		r.consumeProgress(stdout)
+	})
+
+	// Pre-create date folders ahead of midnight for segmented 24/7 recordings.
+	auxStop := make(chan struct{})
+	var auxWG sync.WaitGroup
+	streamDir := StreamRecordDir(cfg.OutputDir, cfg.StreamName)
+	safeName := SanitizeStreamName(cfg.StreamName)
+	if plan.segmented {
+		auxWG.Go(func() {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-auxStop:
+					return
+				case t := <-ticker.C:
+					_ = os.MkdirAll(DateRecordDir(cfg.OutputDir, cfg.StreamName, t), 0o755)
+					_ = os.MkdirAll(DateRecordDir(cfg.OutputDir, cfg.StreamName, t.Add(3*time.Minute)), 0o755)
+				}
+			}
+		})
+	}
+
+	// Periodically finalize completed segmented .recording.mkv files into faststart .mp4.
+	if plan.segmented && cfg.Container == settings.ContainerMP4 {
+		auxWG.Add(1)
+		go func(segCtx context.Context) {
+			defer auxWG.Done()
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-auxStop:
+					return
+				case <-ticker.C:
+					finalizeCompletedSegments(segCtx, cfg.FFmpegPath, streamDir, safeName, true)
+				}
+			}
+		}(ctx)
+	}
+
 	// Optional SRT timestamp writer when copy+SRT mode is enabled.
-	srtStop := make(chan struct{})
-	var srtWG sync.WaitGroup
 	if cfg.TimestampEnabled && cfg.TimestampMode == settings.TimestampCopySRT {
-		srtWG.Go(func() {
-			runSRTTimestampLoop(srtStop, cfg, singleTarget, now)
+		auxWG.Go(func() {
+			runSRTTimestampLoop(auxStop, cfg, plan.livePath, now)
 		})
 	}
 
 	// Retention cleanup ticker while recording.
-	retStop := make(chan struct{})
-	var retWG sync.WaitGroup
 	if cfg.MaxRetentionFiles > 0 {
-		retWG.Go(func() {
+		auxWG.Go(func() {
 			ticker := time.NewTicker(15 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
-				case <-retStop:
+				case <-auxStop:
 					return
 				case <-ticker.C:
 					_, _, _, activeFile, _ := r.Stats()
-					_ = PruneOldRecordings(cfg.OutputDir, cfg.MaxRetentionFiles, activeFile)
+					_ = PruneOldRecordings(streamDir, cfg.MaxRetentionFiles, activeFile)
 				}
 			}
 		})
@@ -385,7 +669,7 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 
 	pipeDone := make(chan error, 1)
 	go func() {
-		pipeDone <- PipeSubscriber(sub, stdin, nil)
+		pipeDone <- PipeSubscriberAligned(sub, stdin, true, 3*time.Second, nil)
 	}()
 
 	waitDone := make(chan error, 1)
@@ -410,24 +694,152 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 			waitErr = <-waitDone
 		}
 	}
+	progWG.Wait()
 	if pipeErr != nil && ctx.Err() == nil && r.logger != nil {
 		r.logger.Warnf("recorder pipe stopped: %v", pipeErr)
 	}
 
-	close(srtStop)
-	srtWG.Wait()
-	close(retStop)
-	retWG.Wait()
+	close(auxStop)
+	auxWG.Wait()
+
+	// Finalize any staging Matroska files into faststart MP4 once FFmpeg has exited.
+	if cfg.Container == settings.ContainerMP4 {
+		remuxCtx, remuxCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if !plan.segmented && plan.livePath != "" && plan.finalPath != "" {
+			if err := remuxMKVToFaststartMP4(remuxCtx, cfg.FFmpegPath, plan.livePath, plan.finalPath); err != nil && r.logger != nil {
+				r.logger.Warnf("finalize mp4 faststart failed (%s): %v", plan.livePath, err)
+			}
+		} else if plan.segmented {
+			finalizeCompletedSegments(remuxCtx, cfg.FFmpegPath, streamDir, safeName, false)
+		}
+		remuxCancel()
+	}
 
 	if cfg.MaxRetentionFiles > 0 {
-		_ = PruneOldRecordings(cfg.OutputDir, cfg.MaxRetentionFiles, "")
+		_ = PruneOldRecordings(streamDir, cfg.MaxRetentionFiles, "")
 	}
 	return waitErr
 }
 
+func (r *RecorderRunner) consumeProgress(stdout io.Reader) {
+	sc := bufio.NewScanner(stdout)
+	for sc.Scan() {
+		if sz, ok := parseProgressTotalSize(sc.Text()); ok {
+			r.progressBytes.Store(sz)
+		}
+	}
+	if err := sc.Err(); err != nil && r.logger != nil {
+		r.logger.Warnf("recorder progress read failed: %v", err)
+	}
+}
+
+func parseProgressTotalSize(line string) (int64, bool) {
+	val, ok := strings.CutPrefix(strings.TrimSpace(line), "total_size=")
+	if !ok {
+		return 0, false
+	}
+	val = strings.TrimSpace(val)
+	if val == "" || strings.EqualFold(val, "N/A") {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(val, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func finalizeCompletedSegments(ctx context.Context, ffmpegPath, streamDir, safePrefix string, skipNewest bool) {
+	var staging []RecordingFile
+	_ = filepath.WalkDir(streamDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr == nil && d != nil && !d.IsDir() {
+			name := d.Name()
+			if strings.HasSuffix(strings.ToLower(name), stagingMKVSuffix) &&
+				(safePrefix == "" || strings.HasPrefix(name, safePrefix+"_")) {
+				if info, infoErr := d.Info(); infoErr == nil {
+					staging = append(staging, RecordingFile{
+						Name:    name,
+						Path:    path,
+						Size:    info.Size(),
+						ModTime: info.ModTime(),
+					})
+				}
+			}
+		}
+		return nil
+	})
+	if len(staging) == 0 {
+		return
+	}
+	sort.Slice(staging, func(i, j int) bool {
+		return staging[i].ModTime.After(staging[j].ModTime)
+	})
+	startIdx := 0
+	if skipNewest {
+		startIdx = 1
+	}
+	for _, item := range staging[startIdx:] {
+		if ctx.Err() != nil {
+			return
+		}
+		dstMP4 := strings.TrimSuffix(item.Path, stagingMKVSuffix) + ".mp4"
+		_ = remuxMKVToFaststartMP4(ctx, ffmpegPath, item.Path, dstMP4)
+	}
+}
+
+func remuxMKVToFaststartMP4(ctx context.Context, ffmpegPath, srcMKV, dstMP4 string) error {
+	info, err := os.Stat(srcMKV)
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		_ = os.Remove(srcMKV)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dstMP4), 0o755); err != nil {
+		return err
+	}
+	tmpMP4 := dstMP4 + ".tmp.mp4"
+	_ = os.Remove(tmpMP4)
+
+	args := []string{
+		"-hide_banner",
+		"-loglevel", "error",
+		"-y",
+		"-i", srcMKV,
+		"-map", "0",
+		"-c", "copy",
+		"-movflags", "+faststart",
+		tmpMP4,
+	}
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	configureBackgroundCmd(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		_ = os.Remove(tmpMP4)
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	tmpInfo, statErr := os.Stat(tmpMP4)
+	if statErr != nil || tmpInfo.Size() == 0 {
+		_ = os.Remove(tmpMP4)
+		return fmt.Errorf("remux produced empty mp4")
+	}
+	if err := os.Rename(tmpMP4, dstMP4); err != nil {
+		_ = os.Remove(tmpMP4)
+		return err
+	}
+	_ = os.Remove(srcMKV)
+	return nil
+}
+
 func runSRTTimestampLoop(stop <-chan struct{}, cfg RecordConfig, singleTarget string, startedAt time.Time) {
 	safeName := SanitizeStreamName(cfg.StreamName)
-	goFmt := strftimeToGoLayout(cfg.TimestampFormat)
+	streamDir := StreamRecordDir(cfg.OutputDir, cfg.StreamName)
+	goFmt := settings.TimestampGoLayout(cfg.TimestampFormat)
 
 	var (
 		curVideoPath string
@@ -445,8 +857,7 @@ func runSRTTimestampLoop(stop <-chan struct{}, cfg RecordConfig, singleTarget st
 
 	openSRTFor := func(videoPath string) {
 		closeCur()
-		ext := filepath.Ext(videoPath)
-		srtPath := strings.TrimSuffix(videoPath, ext) + ".srt"
+		srtPath := srtPathForVideo(videoPath)
 		f, err := os.Create(srtPath)
 		if err != nil {
 			return
@@ -461,7 +872,11 @@ func runSRTTimestampLoop(stop <-chan struct{}, cfg RecordConfig, singleTarget st
 		if singleTarget != "" && curSRTFile == nil {
 			openSRTFor(singleTarget)
 		} else if singleTarget == "" {
-			if newest, ok := latestMatchingRecording(cfg.OutputDir, safeName, startedAt.Add(-2*time.Second)); ok && newest.Path != curVideoPath {
+			newest, ok := latestMatchingRecording(streamDir, safeName, startedAt.Add(-2*time.Second))
+			if !ok {
+				newest, ok = latestMatchingRecording(cfg.OutputDir, safeName, startedAt.Add(-2*time.Second))
+			}
+			if ok && newest.Path != curVideoPath {
 				openSRTFor(newest.Path)
 			}
 		}
@@ -488,6 +903,14 @@ func runSRTTimestampLoop(stop <-chan struct{}, cfg RecordConfig, singleTarget st
 	}
 }
 
+func srtPathForVideo(videoPath string) string {
+	if strings.HasSuffix(strings.ToLower(videoPath), stagingMKVSuffix) {
+		return videoPath[:len(videoPath)-len(stagingMKVSuffix)] + ".srt"
+	}
+	ext := filepath.Ext(videoPath)
+	return strings.TrimSuffix(videoPath, ext) + ".srt"
+}
+
 func formatSRTDuration(d time.Duration) string {
 	totalMs := max(int(d.Milliseconds()), 0)
 	ms := totalMs % 1000
@@ -498,43 +921,46 @@ func formatSRTDuration(d time.Duration) string {
 	return fmt.Sprintf("%02d:%02d:%02d,%03d", h, m, s, ms)
 }
 
-func strftimeToGoLayout(fmtStr string) string {
-	switch fmtStr {
-	case "%Y/%m/%d %H:%M:%S":
-		return "2006/01/02 15:04:05"
-	case "%Y-%m-%dT%H:%M:%S":
-		return "2006-01-02T15:04:05"
-	default:
-		return "2006-01-02 15:04:05"
+func recordingStem(path string) string {
+	lower := strings.ToLower(path)
+	if strings.HasSuffix(lower, stagingMKVSuffix) {
+		return path[:len(path)-len(stagingMKVSuffix)]
 	}
+	return strings.TrimSuffix(path, filepath.Ext(path))
 }
 
-// ListRecentRecordings scans dir and returns video recordings sorted newest first.
+func sessionRecordedBytes(streamDir, safePrefix string, notBefore time.Time) (int64, string) {
+	files := collectRecordings(streamDir, true)
+	byStem := make(map[string]RecordingFile)
+	var newest RecordingFile
+	for _, f := range files {
+		if safePrefix != "" && !strings.HasPrefix(f.Name, safePrefix+"_") {
+			continue
+		}
+		if f.ModTime.Before(notBefore) {
+			continue
+		}
+		stem := recordingStem(f.Path)
+		existing, ok := byStem[stem]
+		// Prefer finalized .mp4 over .recording.mkv if both momentarily exist.
+		if !ok || strings.HasSuffix(strings.ToLower(existing.Name), stagingMKVSuffix) {
+			byStem[stem] = f
+		}
+		if newest.Path == "" || f.ModTime.After(newest.ModTime) {
+			newest = f
+		}
+	}
+	var total int64
+	for _, f := range byStem {
+		total += f.Size
+	}
+	return total, newest.Path
+}
+
+// ListRecentRecordings recursively scans dir (<stream>/<date>/* and legacy flat files)
+// and returns video recordings sorted newest first.
 func ListRecentRecordings(dir string, limit int) []RecordingFile {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	var out []RecordingFile
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(e.Name()))
-		if ext != ".mp4" && ext != ".mkv" {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		out = append(out, RecordingFile{
-			Name:    e.Name(),
-			Path:    filepath.Join(dir, e.Name()),
-			Size:    info.Size(),
-			ModTime: info.ModTime(),
-		})
-	}
+	out := collectRecordings(dir, false)
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ModTime.After(out[j].ModTime)
 	})
@@ -544,8 +970,70 @@ func ListRecentRecordings(dir string, limit int) []RecordingFile {
 	return out
 }
 
+func collectRecordings(dir string, includeStaging bool) []RecordingFile {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	var raw []RecordingFile
+	finalStems := make(map[string]struct{})
+
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr == nil && d != nil {
+			name := d.Name()
+			if d.IsDir() {
+				if path != dir && strings.HasPrefix(name, ".") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			lower := strings.ToLower(name)
+			ext := filepath.Ext(lower)
+			isStaging := strings.HasSuffix(lower, stagingMKVSuffix)
+			if !strings.HasPrefix(name, ".") &&
+				!strings.HasSuffix(lower, ".tmp.mp4") &&
+				(ext == ".mp4" || ext == ".mkv") &&
+				(!isStaging || includeStaging) {
+				if info, infoErr := d.Info(); infoErr == nil {
+					sz := info.Size()
+					if isStaging {
+						if liveSz, ok := liveFileSize(path); ok {
+							sz = liveSz
+						}
+					} else {
+						finalStems[recordingStem(path)] = struct{}{}
+					}
+					raw = append(raw, RecordingFile{
+						Name:    name,
+						Path:    path,
+						Size:    sz,
+						ModTime: info.ModTime(),
+					})
+				}
+			}
+		}
+		return nil
+	})
+
+	if !includeStaging || len(finalStems) == 0 {
+		return raw
+	}
+	out := make([]RecordingFile, 0, len(raw))
+	for _, item := range raw {
+		if strings.HasSuffix(strings.ToLower(item.Name), stagingMKVSuffix) {
+			if _, hasFinal := finalStems[recordingStem(item.Path)]; hasFinal {
+				continue
+			}
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
 func latestMatchingRecording(dir, safePrefix string, notBefore time.Time) (RecordingFile, bool) {
-	files := ListRecentRecordings(dir, 0)
+	files := collectRecordings(dir, true)
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].ModTime.After(files[j].ModTime)
+	})
 	for _, f := range files {
 		if strings.HasPrefix(f.Name, safePrefix+"_") && !f.ModTime.Before(notBefore) {
 			return f, true
@@ -554,7 +1042,8 @@ func latestMatchingRecording(dir, safePrefix string, notBefore time.Time) (Recor
 	return RecordingFile{}, false
 }
 
-// PruneOldRecordings keeps at most maxFiles recordings (plus companion .srt files) in dir.
+// PruneOldRecordings keeps at most maxFiles recordings (plus companion .srt files) in dir
+// and removes empty date subdirectories left behind.
 func PruneOldRecordings(dir string, maxFiles int, activePath string) error {
 	if maxFiles <= 0 {
 		return nil
@@ -563,13 +1052,34 @@ func PruneOldRecordings(dir string, maxFiles int, activePath string) error {
 	if len(files) <= maxFiles {
 		return nil
 	}
+	activeStem := ""
+	if activePath != "" {
+		activeStem = recordingStem(activePath)
+	}
 	for _, f := range files[maxFiles:] {
-		if activePath != "" && f.Path == activePath {
+		if activePath != "" && (f.Path == activePath || recordingStem(f.Path) == activeStem) {
 			continue
 		}
 		_ = os.Remove(f.Path)
-		ext := filepath.Ext(f.Path)
-		_ = os.Remove(strings.TrimSuffix(f.Path, ext) + ".srt")
+		_ = os.Remove(srtPathForVideo(f.Path))
 	}
+	removeEmptyDirs(dir, dir)
 	return nil
+}
+
+func removeEmptyDirs(root, keepRoot string) {
+	var dirs []string
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr == nil && d.IsDir() && path != keepRoot {
+			dirs = append(dirs, path)
+		}
+		return nil
+	})
+	// Remove deepest directories first.
+	for _, dir := range slices.Backward(dirs) {
+		entries, err := os.ReadDir(dir)
+		if err == nil && len(entries) == 0 {
+			_ = os.Remove(dir)
+		}
+	}
 }

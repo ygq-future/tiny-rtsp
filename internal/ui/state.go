@@ -1,12 +1,14 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -34,28 +36,136 @@ type AppHooks struct {
 	BrowseDir    func(current string) string
 	Window       WindowControls
 	OnTraySync   func()
+	DataDir      string
+	Portable     bool
+}
+
+// PaneState holds reactive UI signals and a dedicated GPU-backed YUV bitmap for one stream tile.
+type PaneState struct {
+	ID             string
+	StreamID       *ui.Signal[string]
+	StreamName     *ui.Signal[string]
+	URL            *ui.Signal[string]
+	Transport      *ui.Signal[settings.Transport]
+	Bitmap         *ui.Bitmap
+	ConnState      *ui.Signal[media.ConnState]
+	Connected      *ui.Signal[bool]
+	Recording      *ui.Signal[bool]
+	RecordDuration *ui.Signal[time.Duration]
+	RecordBytes    *ui.Signal[int64]
+	ResW           *ui.Signal[int]
+	ResH           *ui.Signal[int]
+	FPS            *ui.Signal[float64]
+	BitrateBps     *ui.Signal[uint64]
+	PreviewActive  *ui.Signal[bool]
+	PreviewPaused  *ui.Signal[bool]
+	BackgroundShed *ui.Signal[bool]
+	Muted          *ui.Signal[bool]
+	HasFrame       *ui.Signal[bool]
+	LastError      *ui.Signal[string]
+}
+
+func newBlankBitmap() *ui.Bitmap {
+	blank := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	for y := range 2 {
+		for x := range 2 {
+			blank.SetRGBA(x, y, color.RGBA{R: 7, G: 7, B: 9, A: 255})
+		}
+	}
+	return ui.NewBitmap(blank)
+}
+
+func newPaneState(id, streamID, name, rawURL string, trans settings.Transport) *PaneState {
+	if trans != settings.TransportUDP {
+		trans = settings.TransportTCP
+	}
+	return &PaneState{
+		ID:             id,
+		StreamID:       ui.NewSignal(streamID),
+		StreamName:     ui.NewSignal(name),
+		URL:            ui.NewSignal(rawURL),
+		Transport:      ui.NewSignal(trans),
+		Bitmap:         newBlankBitmap(),
+		ConnState:      ui.NewSignal(media.StateIdle),
+		Connected:      ui.NewSignal(false),
+		Recording:      ui.NewSignal(false),
+		RecordDuration: ui.NewSignal(time.Duration(0)),
+		RecordBytes:    ui.NewSignal(int64(0)),
+		ResW:           ui.NewSignal(0),
+		ResH:           ui.NewSignal(0),
+		FPS:            ui.NewSignal(0.0),
+		BitrateBps:     ui.NewSignal(uint64(0)),
+		PreviewActive:  ui.NewSignal(false),
+		PreviewPaused:  ui.NewSignal(false),
+		BackgroundShed: ui.NewSignal(false),
+		Muted:          ui.NewSignal(true),
+		HasFrame:       ui.NewSignal(false),
+		LastError:      ui.NewSignal(""),
+	}
+}
+
+func (p *PaneState) applyTelemetry(pt media.PaneTelemetry) {
+	p.StreamID.Set(pt.StreamID)
+	p.StreamName.Set(pt.StreamName)
+	p.URL.Set(pt.URL)
+	p.Transport.Set(pt.Transport)
+	p.ConnState.Set(pt.State)
+	p.Connected.Set(pt.Connected)
+	p.Recording.Set(pt.Recording)
+	p.RecordDuration.Set(pt.RecordDuration)
+	p.RecordBytes.Set(pt.RecordBytes)
+	p.ResW.Set(pt.ResolutionW)
+	p.ResH.Set(pt.ResolutionH)
+	p.FPS.Set(pt.FPS)
+	p.BitrateBps.Set(pt.BitrateBps)
+	p.PreviewActive.Set(pt.PreviewActive)
+	p.PreviewPaused.Set(pt.PreviewPaused)
+	p.BackgroundShed.Set(pt.BackgroundShed)
+	p.Muted.Set(pt.Muted)
+	p.LastError.Set(pt.LastError)
+
+	if !pt.PreviewActive && (!pt.Connected || pt.BackgroundShed) {
+		p.HasFrame.Set(false)
+	}
 }
 
 // AppState holds all retained reactive signals for the TinyRTSP UI.
 type AppState struct {
 	hooks      AppHooks
 	AppVersion string
+	Portable   bool
 
-	ctxMu sync.Mutex
-	uiCtx *ui.Context
+	ctxMu     sync.Mutex
+	uiCtx     *ui.Context
+	clockStop chan struct{}
 
-	// Single GPU-backed YUV-capable bitmap reused for every incoming frame.
+	// Legacy single-pane bitmap preserved for test/single-view mirroring.
 	Bitmap *ui.Bitmap
 
+	// Multi-pane stage state
+	Panes          *ui.Signal[[]*PaneState]
+	ActivePaneID   *ui.Signal[string]
+	RecordingCount *ui.Signal[int]
+	StageDragOver  *ui.Signal[bool]
+	localPaneSeq   atomic.Uint64
+
 	// Appearance & Shell
-	ThemeMode     *ui.Signal[settings.ThemeMode]
-	SystemDark    *ui.Signal[bool]
-	Lang          *ui.Signal[settings.Language]
-	SidebarOpen   *ui.Signal[bool]
-	SettingsOpen  *ui.Signal[bool]
-	AddStreamOpen *ui.Signal[bool]
-	AddStreamName *ui.Signal[string]
-	AddStreamURL  *ui.Signal[string]
+	ThemeMode    *ui.Signal[settings.ThemeMode]
+	SystemDark   *ui.Signal[bool]
+	Lang         *ui.Signal[settings.Language]
+	SidebarOpen  *ui.Signal[bool]
+	SettingsOpen *ui.Signal[bool]
+
+	// Add / Edit Stream Modal
+	StreamModalOpen      *ui.Signal[bool]
+	StreamModalEditID    *ui.Signal[string]
+	StreamModalName      *ui.Signal[string]
+	StreamModalURL       *ui.Signal[string]
+	StreamModalTransport *ui.Signal[settings.Transport]
+
+	// Delete Stream Confirmation Modal
+	DeleteConfirmOpen *ui.Signal[bool]
+	DeleteTarget      *ui.Signal[settings.StreamPreset]
 
 	// Stream Connection & Presets
 	URLInput    *ui.Signal[string]
@@ -64,6 +174,7 @@ type AppState struct {
 	RecentFiles *ui.Signal[[]media.RecordingFile]
 
 	// Settings Signals
+	DataDir           *ui.Signal[string]
 	OutputDir         *ui.Signal[string]
 	Container         *ui.Signal[settings.Container]
 	SegmentMinutes    *ui.Signal[int]
@@ -79,7 +190,7 @@ type AppState struct {
 	PausePreviewBg    *ui.Signal[bool]
 	MaxRetentionFiles *ui.Signal[int]
 
-	// Live Telemetry
+	// Active/Aggregate Live Telemetry
 	ConnState      *ui.Signal[media.ConnState]
 	Connected      *ui.Signal[bool]
 	Recording      *ui.Signal[bool]
@@ -104,78 +215,118 @@ type AppState struct {
 
 // NewAppState initializes reactive UI signals from initial settings and environment flags.
 func NewAppState(cfg settings.Settings, version string, ffmpegReady bool, hooks AppHooks) *AppState {
-	blank := image.NewRGBA(image.Rect(0, 0, 2, 2))
-	for y := range 2 {
-		for x := range 2 {
-			blank.SetRGBA(x, y, color.RGBA{R: 7, G: 7, B: 9, A: 255})
-		}
-	}
 	if hooks.Window.IsMaximized == nil {
 		hooks.Window.IsMaximized = ui.NewSignal(false)
 	}
 	if strings.TrimSpace(version) == "" {
 		version = "1.0.0"
 	}
+	dataDir := strings.TrimSpace(hooks.DataDir)
+	if dataDir == "" {
+		dataDir = cfg.OutputDir
+	}
 
 	st := &AppState{
-		hooks:             hooks,
-		AppVersion:        version,
-		Bitmap:            ui.NewBitmap(blank),
-		ThemeMode:         ui.NewSignal(cfg.Theme),
-		SystemDark:        ui.NewSignal(true),
-		Lang:              ui.NewSignal(cfg.Language),
-		SidebarOpen:       ui.NewSignal(cfg.SidebarOpen),
-		SettingsOpen:      ui.NewSignal(false),
-		AddStreamOpen:     ui.NewSignal(false),
-		AddStreamName:     ui.NewSignal(""),
-		AddStreamURL:      ui.NewSignal(""),
-		URLInput:          ui.NewSignal(cfg.LastURL),
-		Transport:         ui.NewSignal(cfg.Transport),
-		Streams:           ui.NewSignalFunc(slices.Clone(cfg.Streams), slices.Equal),
-		RecentFiles:       ui.NewSignalFunc(media.ListRecentRecordings(cfg.OutputDir, 10), slices.Equal),
-		OutputDir:         ui.NewSignal(cfg.OutputDir),
-		Container:         ui.NewSignal(cfg.Container),
-		SegmentMinutes:    ui.NewSignal(cfg.SegmentMinutes),
-		TimestampEnabled:  ui.NewSignal(cfg.TimestampEnabled),
-		TimestampMode:     ui.NewSignal(cfg.TimestampMode),
-		TimestampPosition: ui.NewSignal(cfg.TimestampPosition),
-		TimestampFormat:   ui.NewSignal(cfg.TimestampFormat),
-		TimestampFontSize: ui.NewSignal(cfg.TimestampFontSize),
-		Encoder:           ui.NewSignal(cfg.Encoder),
-		PreviewMaxHeight:  ui.NewSignal(cfg.PreviewMaxHeight),
-		RecordAudio:       ui.NewSignal(cfg.RecordAudio),
-		CloseToTray:       ui.NewSignal(cfg.CloseToTray),
-		PausePreviewBg:    ui.NewSignal(cfg.PausePreviewInBackground),
-		MaxRetentionFiles: ui.NewSignal(cfg.MaxRetentionFiles),
-		ConnState:         ui.NewSignal(media.StateIdle),
-		Connected:         ui.NewSignal(false),
-		Recording:         ui.NewSignal(false),
-		RecordDuration:    ui.NewSignal(time.Duration(0)),
-		RecordBytes:       ui.NewSignal(int64(0)),
-		ResW:              ui.NewSignal(0),
-		ResH:              ui.NewSignal(0),
-		FPS:               ui.NewSignal(0.0),
-		BitrateBps:        ui.NewSignal(uint64(0)),
-		RSSBytes:          ui.NewSignal(uint64(0)),
-		HeapBytes:         ui.NewSignal(uint64(0)),
-		PreviewActive:     ui.NewSignal(false),
-		PreviewPaused:     ui.NewSignal(false),
-		Muted:             ui.NewSignal(true),
-		WindowHidden:      ui.NewSignal(false),
-		HasFrame:          ui.NewSignal(false),
-		FFmpegReady:       ui.NewSignal(ffmpegReady),
-		HWEncoder:         ui.NewSignal("libx264"),
-		LastError:         ui.NewSignal(""),
-		ClockText:         ui.NewSignal(FormatTimestampNow(cfg.TimestampFormat)),
+		hooks:                hooks,
+		AppVersion:           version,
+		Portable:             hooks.Portable,
+		Bitmap:               newBlankBitmap(),
+		Panes:                ui.NewSignalFunc([]*PaneState(nil), slices.Equal),
+		ActivePaneID:         ui.NewSignal(""),
+		RecordingCount:       ui.NewSignal(0),
+		StageDragOver:        ui.NewSignal(false),
+		ThemeMode:            ui.NewSignal(cfg.Theme),
+		SystemDark:           ui.NewSignal(true),
+		Lang:                 ui.NewSignal(cfg.Language),
+		SidebarOpen:          ui.NewSignal(cfg.SidebarOpen),
+		SettingsOpen:         ui.NewSignal(false),
+		StreamModalOpen:      ui.NewSignal(false),
+		StreamModalEditID:    ui.NewSignal(""),
+		StreamModalName:      ui.NewSignal(""),
+		StreamModalURL:       ui.NewSignal(""),
+		StreamModalTransport: ui.NewSignal(cfg.Transport),
+		DeleteConfirmOpen:    ui.NewSignal(false),
+		DeleteTarget:         ui.NewSignal(settings.StreamPreset{}),
+		URLInput:             ui.NewSignal(cfg.LastURL),
+		Transport:            ui.NewSignal(cfg.Transport),
+		Streams:              ui.NewSignalFunc(slices.Clone(cfg.Streams), slices.Equal),
+		RecentFiles:          ui.NewSignalFunc(media.ListRecentRecordings(cfg.OutputDir, 10), slices.Equal),
+		DataDir:              ui.NewSignal(dataDir),
+		OutputDir:            ui.NewSignal(cfg.OutputDir),
+		Container:            ui.NewSignal(cfg.Container),
+		SegmentMinutes:       ui.NewSignal(cfg.SegmentMinutes),
+		TimestampEnabled:     ui.NewSignal(cfg.TimestampEnabled),
+		TimestampMode:        ui.NewSignal(cfg.TimestampMode),
+		TimestampPosition:    ui.NewSignal(cfg.TimestampPosition),
+		TimestampFormat:      ui.NewSignal(cfg.TimestampFormat),
+		TimestampFontSize:    ui.NewSignal(cfg.TimestampFontSize),
+		Encoder:              ui.NewSignal(cfg.Encoder),
+		PreviewMaxHeight:     ui.NewSignal(cfg.PreviewMaxHeight),
+		RecordAudio:          ui.NewSignal(cfg.RecordAudio),
+		CloseToTray:          ui.NewSignal(cfg.CloseToTray),
+		PausePreviewBg:       ui.NewSignal(cfg.PausePreviewInBackground),
+		MaxRetentionFiles:    ui.NewSignal(cfg.MaxRetentionFiles),
+		ConnState:            ui.NewSignal(media.StateIdle),
+		Connected:            ui.NewSignal(false),
+		Recording:            ui.NewSignal(false),
+		RecordDuration:       ui.NewSignal(time.Duration(0)),
+		RecordBytes:          ui.NewSignal(int64(0)),
+		ResW:                 ui.NewSignal(0),
+		ResH:                 ui.NewSignal(0),
+		FPS:                  ui.NewSignal(0.0),
+		BitrateBps:           ui.NewSignal(uint64(0)),
+		RSSBytes:             ui.NewSignal(uint64(0)),
+		HeapBytes:            ui.NewSignal(uint64(0)),
+		PreviewActive:        ui.NewSignal(false),
+		PreviewPaused:        ui.NewSignal(false),
+		Muted:                ui.NewSignal(true),
+		WindowHidden:         ui.NewSignal(false),
+		HasFrame:             ui.NewSignal(false),
+		FFmpegReady:          ui.NewSignal(ffmpegReady),
+		HWEncoder:            ui.NewSignal("libx264"),
+		LastError:            ui.NewSignal(""),
+		ClockText:            ui.NewSignal(FormatTimestampNow(cfg.TimestampFormat)),
 	}
 	return st
 }
 
-// BindContext registers the active MyGo UI context for safe cross-goroutine updates.
+// BindContext registers the active MyGo UI context for safe cross-goroutine updates
+// and starts a live wall-clock ticker for preview timestamp overlays.
 func (s *AppState) BindContext(c *ui.Context) {
 	s.ctxMu.Lock()
+	if s.clockStop != nil {
+		close(s.clockStop)
+		s.clockStop = nil
+	}
 	s.uiCtx = c
+	var stop chan struct{}
+	if c != nil {
+		stop = make(chan struct{})
+		s.clockStop = stop
+	}
 	s.ctxMu.Unlock()
+
+	if stop != nil {
+		go s.runClockLoop(stop)
+	}
+}
+
+func (s *AppState) runClockLoop(stop <-chan struct{}) {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			s.Post(func() {
+				next := FormatTimestampNow(s.TimestampFormat.Peek())
+				if s.ClockText.Peek() != next {
+					s.ClockText.Set(next)
+				}
+			})
+		}
+	}
 }
 
 // Post schedules fn onto the UI main thread if a window context is bound.
@@ -188,13 +339,47 @@ func (s *AppState) Post(fn func()) {
 	}
 }
 
-// NotifyFrame is invoked by FrameMailbox when a new decoded I420 frame is ready.
+func (s *AppState) showToast(msg string) {
+	if strings.TrimSpace(msg) == "" {
+		return
+	}
+	s.ctxMu.Lock()
+	c := s.uiCtx
+	s.ctxMu.Unlock()
+	if c != nil {
+		c.Toast(msg)
+	}
+}
+
+// NotifyFrame is invoked for legacy single-pane FrameMailbox notifications.
 func (s *AppState) NotifyFrame() {
+	s.NotifyPaneFrame(s.ActivePaneID.Peek())
+}
+
+// NotifyPaneFrame is invoked when a pane's FrameMailbox has a new decoded I420 frame ready.
+func (s *AppState) NotifyPaneFrame(paneID string) {
 	s.Post(func() {
 		if s.hooks.Controller == nil {
 			return
 		}
-		if img, ok := s.hooks.Controller.ConsumeDisplayFrame(); ok {
+		img, ok := s.hooks.Controller.ConsumePaneDisplayFrame(paneID)
+		if !ok {
+			return
+		}
+		var target *PaneState
+		for _, p := range s.Panes.Peek() {
+			if p.ID == paneID {
+				target = p
+				break
+			}
+		}
+		if target != nil {
+			target.Bitmap.UpdateYUV(img)
+			if !target.HasFrame.Peek() {
+				target.HasFrame.Set(true)
+			}
+		}
+		if paneID == s.ActivePaneID.Peek() || paneID == "" {
 			s.Bitmap.UpdateYUV(img)
 			if !s.HasFrame.Peek() {
 				s.HasFrame.Set(true)
@@ -212,7 +397,70 @@ func (s *AppState) ApplyTelemetry(tel media.Telemetry) {
 
 func (s *AppState) applyTelemetryOnMain(tel media.Telemetry) {
 	prevRec := s.Recording.Peek()
+	prevRecCount := s.RecordingCount.Peek()
 	prevState := s.ConnState.Peek()
+
+	// Reconcile pane view models by stable PaneID so live bitmaps & transitions stay intact.
+	paneList := tel.Panes
+	if len(paneList) == 0 && (tel.Connected || tel.Recording || tel.State != media.StateIdle) {
+		paneID := tel.ActivePaneID
+		if paneID == "" {
+			paneID = "pane-1"
+		}
+		paneList = []media.PaneTelemetry{{
+			PaneID:         paneID,
+			StreamName:     settings.SuggestStreamName(s.URLInput.Peek()),
+			URL:            s.URLInput.Peek(),
+			Transport:      s.Transport.Peek(),
+			State:          tel.State,
+			Connected:      tel.Connected,
+			LastError:      tel.LastError,
+			ReconnectCount: tel.ReconnectCount,
+			Recording:      tel.Recording,
+			RecordDuration: tel.RecordDuration,
+			RecordBytes:    tel.RecordBytes,
+			RecordFile:     tel.RecordFile,
+			ResolutionW:    tel.ResolutionW,
+			ResolutionH:    tel.ResolutionH,
+			FPS:            tel.FPS,
+			BitrateBps:     tel.BitrateBps,
+			PreviewActive:  tel.PreviewActive,
+			PreviewPaused:  tel.PreviewPaused,
+			BackgroundShed: tel.BackgroundShed,
+			Muted:          tel.Muted,
+		}}
+	}
+
+	existing := s.Panes.Peek()
+	byID := make(map[string]*PaneState, len(existing))
+	for _, p := range existing {
+		byID[p.ID] = p
+	}
+	nextPanes := make([]*PaneState, 0, len(paneList))
+	for _, pt := range paneList {
+		p, ok := byID[pt.PaneID]
+		if !ok {
+			p = newPaneState(pt.PaneID, pt.StreamID, pt.StreamName, pt.URL, pt.Transport)
+			if len(tel.Panes) == 0 && s.Bitmap != nil {
+				p.Bitmap = s.Bitmap
+			}
+		}
+		p.applyTelemetry(pt)
+		nextPanes = append(nextPanes, p)
+	}
+	s.Panes.Set(nextPanes)
+
+	activeID := tel.ActivePaneID
+	if activeID == "" && len(nextPanes) > 0 {
+		activeID = nextPanes[0].ID
+	}
+	s.ActivePaneID.Set(activeID)
+
+	recCount := tel.RecordingCount
+	if recCount == 0 && tel.Recording {
+		recCount = 1
+	}
+	s.RecordingCount.Set(recCount)
 
 	s.ConnState.Set(tel.State)
 	s.Connected.Set(tel.Connected)
@@ -234,16 +482,62 @@ func (s *AppState) applyTelemetryOnMain(tel media.Telemetry) {
 	s.RecentFiles.Set(tel.RecentFiles)
 	s.ClockText.Set(FormatTimestampNow(s.TimestampFormat.Peek()))
 
-	if !tel.PreviewActive {
-		// Keep last frame visible only if user manually paused; clear if disconnected or background-shed.
-		if !tel.Connected || (s.WindowHidden.Peek() && s.PausePreviewBg.Peek()) {
-			s.HasFrame.Set(false)
-		}
+	if !tel.PreviewActive && (!tel.Connected || tel.BackgroundShed) {
+		s.HasFrame.Set(false)
 	}
 
-	if (prevRec != tel.Recording || prevState != tel.State) && s.hooks.OnTraySync != nil {
+	if (prevRec != tel.Recording || prevRecCount != recCount || prevState != tel.State) && s.hooks.OnTraySync != nil {
 		s.hooks.OnTraySync()
 	}
+}
+
+// ActivePane returns the currently focused pane reactively (for UI bindings).
+func (s *AppState) ActivePane() *PaneState {
+	panes := s.Panes.Get()
+	if len(panes) == 0 {
+		return nil
+	}
+	aid := s.ActivePaneID.Get()
+	for _, p := range panes {
+		if p.ID == aid {
+			return p
+		}
+	}
+	return panes[0]
+}
+
+// ActivePanePeek returns the currently focused pane non-reactively (for event handlers).
+func (s *AppState) ActivePanePeek() *PaneState {
+	panes := s.Panes.Peek()
+	if len(panes) == 0 {
+		return nil
+	}
+	aid := s.ActivePaneID.Peek()
+	for _, p := range panes {
+		if p.ID == aid {
+			return p
+		}
+	}
+	return panes[0]
+}
+
+// PresetStatus reports reactively whether a preset is currently playing and/or recording in any pane.
+func (s *AppState) PresetStatus(p settings.StreamPreset) (playing, recording bool) {
+	wantURL := strings.TrimSpace(p.URL)
+	for _, pane := range s.Panes.Get() {
+		idMatch := p.ID != "" && pane.StreamID.Get() == p.ID
+		urlMatch := wantURL != "" && strings.TrimSpace(pane.URL.Get()) == wantURL
+		if !idMatch && !urlMatch {
+			continue
+		}
+		if pane.Connected.Get() {
+			playing = true
+		}
+		if pane.Recording.Get() {
+			recording = true
+		}
+	}
+	return playing, recording
 }
 
 // SnapshotSettings reads current UI settings signals into a concrete settings.Settings.
@@ -292,14 +586,52 @@ func (s *AppState) TPeek(k i18n.Key) string {
 	return i18n.T(s.Lang.Peek(), k)
 }
 
+func sameEndpointUI(aURL string, aTrans settings.Transport, bURL string, bTrans settings.Transport) bool {
+	if aTrans != settings.TransportUDP {
+		aTrans = settings.TransportTCP
+	}
+	if bTrans != settings.TransportUDP {
+		bTrans = settings.TransportTCP
+	}
+	return strings.TrimSpace(aURL) == strings.TrimSpace(bURL) && aTrans == bTrans
+}
+
+func (s *AppState) syncSummaryFromLocalPanes() {
+	panes := s.Panes.Peek()
+	active := s.ActivePanePeek()
+	recCount := 0
+	for _, p := range panes {
+		if p.Recording.Peek() {
+			recCount++
+		}
+	}
+	s.RecordingCount.Set(recCount)
+	s.Recording.Set(recCount > 0)
+	if active == nil {
+		s.Connected.Set(false)
+		s.ConnState.Set(media.StateIdle)
+		s.HasFrame.Set(false)
+		s.PreviewPaused.Set(false)
+		s.Muted.Set(true)
+		return
+	}
+	s.ActivePaneID.Set(active.ID)
+	s.Connected.Set(active.Connected.Peek())
+	s.ConnState.Set(active.ConnState.Peek())
+	s.HasFrame.Set(active.HasFrame.Peek())
+	s.PreviewPaused.Set(active.PreviewPaused.Peek())
+	s.Muted.Set(active.Muted.Peek())
+	s.URLInput.Set(active.URL.Peek())
+	s.Transport.Set(active.Transport.Peek())
+}
+
 func (s *AppState) ToggleConnect() {
-	if s.Connected.Peek() {
+	active := s.ActivePanePeek()
+	if active != nil && active.Connected.Peek() {
 		if s.hooks.Controller != nil {
 			s.hooks.Controller.Disconnect()
 		} else {
-			s.Connected.Set(false)
-			s.ConnState.Set(media.StateIdle)
-			s.HasFrame.Set(false)
+			s.closeLocalPane(active.ID)
 		}
 		return
 	}
@@ -312,9 +644,12 @@ func (s *AppState) ToggleConnect() {
 		if err := s.hooks.Controller.Connect(rawURL, s.Transport.Peek()); err != nil {
 			s.LastError.Set(err.Error())
 		}
-	} else {
-		s.Connected.Set(true)
-		s.ConnState.Set(media.StateLive)
+		return
+	}
+	p := s.addOrReuseLocalPane("", settings.SuggestStreamName(rawURL), rawURL, s.Transport.Peek(), true)
+	if p != nil {
+		s.ActivePaneID.Set(p.ID)
+		s.syncSummaryFromLocalPanes()
 	}
 }
 
@@ -322,22 +657,231 @@ func (s *AppState) ConnectPreset(p settings.StreamPreset) {
 	s.URLInput.Set(p.URL)
 	s.Transport.Set(p.Transport)
 	s.PersistSettings()
+
 	if s.hooks.Controller != nil {
-		if err := s.hooks.Controller.Connect(p.URL, p.Transport); err != nil {
-			s.LastError.Set(err.Error())
+		if _, err := s.hooks.Controller.OpenSingleOrFocusPane(p.ID, p.Name, p.URL, p.Transport); err != nil {
+			if errors.Is(err, media.ErrMaxPanesReached) {
+				s.showToast(s.TPeek(i18n.KeyMaxPanesReached))
+			} else {
+				s.LastError.Set(err.Error())
+			}
 		}
-	} else {
-		s.Connected.Set(true)
-		s.ConnState.Set(media.StateLive)
+		return
+	}
+
+	// Headless UI fallback: focus existing matching pane without reconnecting.
+	for _, pane := range s.Panes.Peek() {
+		if pane.Connected.Peek() && sameEndpointUI(pane.URL.Peek(), pane.Transport.Peek(), p.URL, p.Transport) {
+			pane.StreamID.Set(p.ID)
+			pane.StreamName.Set(p.Name)
+			pane.PreviewPaused.Set(false)
+			s.ActivePaneID.Set(pane.ID)
+			s.syncSummaryFromLocalPanes()
+			return
+		}
+	}
+	active := s.ActivePanePeek()
+	switch {
+	case active == nil:
+		pane := s.addOrReuseLocalPane(p.ID, p.Name, p.URL, p.Transport, false)
+		if pane != nil {
+			s.ActivePaneID.Set(pane.ID)
+		}
+	case !active.Recording.Peek():
+		active.StreamID.Set(p.ID)
+		active.StreamName.Set(p.Name)
+		active.URL.Set(p.URL)
+		active.Transport.Set(p.Transport)
+		active.Connected.Set(true)
+		active.ConnState.Set(media.StateLive)
+		active.PreviewPaused.Set(false)
+	case len(s.Panes.Peek()) < media.MaxPanes:
+		pane := s.addOrReuseLocalPane(p.ID, p.Name, p.URL, p.Transport, false)
+		if pane != nil {
+			s.ActivePaneID.Set(pane.ID)
+		}
+	default:
+		s.showToast(s.TPeek(i18n.KeyMaxPanesReached))
+		return
+	}
+	s.syncSummaryFromLocalPanes()
+}
+
+// DropPresetToStage adds a stream preset into the multi-pane stage grid (or focuses it if already active).
+func (s *AppState) DropPresetToStage(p settings.StreamPreset) {
+	if strings.TrimSpace(p.URL) == "" {
+		return
+	}
+	s.StageDragOver.Set(false)
+	s.URLInput.Set(p.URL)
+	s.Transport.Set(p.Transport)
+	s.PersistSettings()
+
+	if s.hooks.Controller != nil {
+		if _, _, err := s.hooks.Controller.AddOrFocusPane(p.ID, p.Name, p.URL, p.Transport); err != nil {
+			if errors.Is(err, media.ErrMaxPanesReached) {
+				s.showToast(s.TPeek(i18n.KeyMaxPanesReached))
+			} else {
+				s.LastError.Set(err.Error())
+			}
+		}
+		return
+	}
+
+	pane := s.addOrReuseLocalPane(p.ID, p.Name, p.URL, p.Transport, false)
+	if pane == nil {
+		s.showToast(s.TPeek(i18n.KeyMaxPanesReached))
+		return
+	}
+	s.ActivePaneID.Set(pane.ID)
+	s.syncSummaryFromLocalPanes()
+}
+
+func (s *AppState) addOrReuseLocalPane(streamID, name, rawURL string, trans settings.Transport, replaceActive bool) *PaneState {
+	for _, pane := range s.Panes.Peek() {
+		if pane.Connected.Peek() && sameEndpointUI(pane.URL.Peek(), pane.Transport.Peek(), rawURL, trans) {
+			if streamID != "" {
+				pane.StreamID.Set(streamID)
+			}
+			if name != "" {
+				pane.StreamName.Set(name)
+			}
+			pane.PreviewPaused.Set(false)
+			return pane
+		}
+	}
+	if replaceActive {
+		if active := s.ActivePanePeek(); active != nil {
+			active.StreamID.Set(streamID)
+			active.StreamName.Set(name)
+			active.URL.Set(rawURL)
+			active.Transport.Set(trans)
+			active.Connected.Set(true)
+			active.ConnState.Set(media.StateLive)
+			active.PreviewPaused.Set(false)
+			return active
+		}
+	}
+	for _, pane := range s.Panes.Peek() {
+		if !pane.Connected.Peek() {
+			pane.StreamID.Set(streamID)
+			pane.StreamName.Set(name)
+			pane.URL.Set(rawURL)
+			pane.Transport.Set(trans)
+			pane.Connected.Set(true)
+			pane.ConnState.Set(media.StateLive)
+			return pane
+		}
+	}
+	panes := s.Panes.Peek()
+	if len(panes) >= media.MaxPanes {
+		return nil
+	}
+	seq := s.localPaneSeq.Add(1)
+	p := newPaneState(fmt.Sprintf("pane-%d", seq), streamID, name, rawURL, trans)
+	if len(panes) == 0 && s.Bitmap != nil {
+		p.Bitmap = s.Bitmap
+	}
+	p.Connected.Set(true)
+	p.ConnState.Set(media.StateLive)
+	p.PreviewActive.Set(true)
+	next := append(slices.Clone(panes), p)
+	s.Panes.Set(next)
+	return p
+}
+
+func (s *AppState) closeLocalPane(paneID string) {
+	panes := s.Panes.Peek()
+	next := make([]*PaneState, 0, len(panes))
+	for _, p := range panes {
+		if p.ID != paneID {
+			next = append(next, p)
+		}
+	}
+	s.Panes.Set(next)
+	if s.ActivePaneID.Peek() == paneID {
+		if len(next) > 0 {
+			s.ActivePaneID.Set(next[0].ID)
+		} else {
+			s.ActivePaneID.Set("")
+		}
+	}
+	s.syncSummaryFromLocalPanes()
+}
+
+func (s *AppState) FocusPane(paneID string) {
+	if paneID == "" || s.ActivePaneID.Peek() == paneID {
+		return
+	}
+	if s.hooks.Controller != nil {
+		s.hooks.Controller.FocusPane(paneID)
+		return
+	}
+	for _, p := range s.Panes.Peek() {
+		if p.ID == paneID {
+			s.ActivePaneID.Set(paneID)
+			s.syncSummaryFromLocalPanes()
+			return
+		}
 	}
 }
 
+func (s *AppState) ClosePane(paneID string) {
+	if paneID == "" {
+		return
+	}
+	if s.hooks.Controller != nil {
+		s.hooks.Controller.ClosePane(paneID)
+		return
+	}
+	s.closeLocalPane(paneID)
+}
+
 func (s *AppState) ToggleRecording() {
+	active := s.ActivePanePeek()
+	if active != nil {
+		s.ToggleRecordingPane(active.ID)
+		return
+	}
 	if s.Recording.Peek() {
+		s.ToggleRecordingAll()
+		return
+	}
+	s.PersistSettings()
+	if s.hooks.Controller != nil {
+		if err := s.hooks.Controller.StartRecording(); err != nil {
+			s.LastError.Set(err.Error())
+		}
+	} else if rawURL := strings.TrimSpace(s.URLInput.Peek()); rawURL != "" {
+		p := s.addOrReuseLocalPane("", settings.SuggestStreamName(rawURL), rawURL, s.Transport.Peek(), false)
+		if p != nil {
+			p.Recording.Set(true)
+			s.ActivePaneID.Set(p.ID)
+			s.syncSummaryFromLocalPanes()
+		}
+	}
+	if s.hooks.OnTraySync != nil {
+		s.hooks.OnTraySync()
+	}
+}
+
+func (s *AppState) ToggleRecordingPane(paneID string) {
+	var target *PaneState
+	for _, p := range s.Panes.Peek() {
+		if p.ID == paneID {
+			target = p
+			break
+		}
+	}
+	if target == nil {
+		return
+	}
+	if target.Recording.Peek() {
 		if s.hooks.Controller != nil {
-			s.hooks.Controller.StopRecording()
+			s.hooks.Controller.StopRecordingPane(paneID)
 		} else {
-			s.Recording.Set(false)
+			target.Recording.Set(false)
+			s.syncSummaryFromLocalPanes()
 		}
 		if s.hooks.OnTraySync != nil {
 			s.hooks.OnTraySync()
@@ -346,13 +890,43 @@ func (s *AppState) ToggleRecording() {
 	}
 	s.PersistSettings()
 	if s.hooks.Controller != nil {
-		if err := s.hooks.Controller.StartRecording(); err != nil {
+		if err := s.hooks.Controller.StartRecordingPane(paneID); err != nil {
 			s.LastError.Set(err.Error())
 		}
-	} else if strings.TrimSpace(s.URLInput.Peek()) != "" {
-		s.Recording.Set(true)
-		s.Connected.Set(true)
-		s.ConnState.Set(media.StateLive)
+	} else {
+		target.Recording.Set(true)
+		s.syncSummaryFromLocalPanes()
+	}
+	if s.hooks.OnTraySync != nil {
+		s.hooks.OnTraySync()
+	}
+}
+
+func (s *AppState) ToggleRecordingAll() {
+	if s.RecordingCount.Peek() > 0 {
+		if s.hooks.Controller != nil {
+			s.hooks.Controller.StopRecordingAll()
+		} else {
+			for _, p := range s.Panes.Peek() {
+				p.Recording.Set(false)
+			}
+			s.syncSummaryFromLocalPanes()
+		}
+		if s.hooks.OnTraySync != nil {
+			s.hooks.OnTraySync()
+		}
+		return
+	}
+	s.PersistSettings()
+	if s.hooks.Controller != nil {
+		if err := s.hooks.Controller.StartRecordingAll(); err != nil {
+			s.LastError.Set(err.Error())
+		}
+	} else {
+		for _, p := range s.Panes.Peek() {
+			p.Recording.Set(true)
+		}
+		s.syncSummaryFromLocalPanes()
 	}
 	if s.hooks.OnTraySync != nil {
 		s.hooks.OnTraySync()
@@ -360,20 +934,67 @@ func (s *AppState) ToggleRecording() {
 }
 
 func (s *AppState) TogglePreviewPause() {
+	if active := s.ActivePanePeek(); active != nil {
+		s.TogglePreviewPausePane(active.ID)
+		return
+	}
 	if s.hooks.Controller != nil {
 		paused := s.hooks.Controller.TogglePreviewPause()
 		s.PreviewPaused.Set(paused)
-	} else {
-		s.PreviewPaused.Update(func(v bool) bool { return !v })
+	}
+}
+
+func (s *AppState) TogglePreviewPausePane(paneID string) {
+	if s.hooks.Controller != nil {
+		paused := s.hooks.Controller.TogglePreviewPausePane(paneID)
+		if paneID == s.ActivePaneID.Peek() {
+			s.PreviewPaused.Set(paused)
+		}
+		return
+	}
+	for _, p := range s.Panes.Peek() {
+		if p.ID == paneID {
+			p.PreviewPaused.Update(func(v bool) bool { return !v })
+			s.syncSummaryFromLocalPanes()
+			return
+		}
 	}
 }
 
 func (s *AppState) ToggleMute() {
+	if active := s.ActivePanePeek(); active != nil {
+		s.ToggleMutePane(active.ID)
+		return
+	}
 	if s.hooks.Controller != nil {
 		muted := s.hooks.Controller.ToggleMute()
 		s.Muted.Set(muted)
-	} else {
-		s.Muted.Update(func(v bool) bool { return !v })
+	}
+}
+
+func (s *AppState) ToggleMutePane(paneID string) {
+	if s.hooks.Controller != nil {
+		muted := s.hooks.Controller.ToggleMutePane(paneID)
+		if paneID == s.ActivePaneID.Peek() {
+			s.Muted.Set(muted)
+		}
+		return
+	}
+	for _, p := range s.Panes.Peek() {
+		if p.ID == paneID {
+			nextMuted := !p.Muted.Peek()
+			p.Muted.Set(nextMuted)
+			if !nextMuted {
+				for _, other := range s.Panes.Peek() {
+					if other.ID != p.ID {
+						other.Muted.Set(true)
+					}
+				}
+				s.ActivePaneID.Set(p.ID)
+			}
+			s.syncSummaryFromLocalPanes()
+			return
+		}
 	}
 }
 
@@ -386,47 +1007,132 @@ func (s *AppState) SaveSnapshot() {
 		s.LastError.Set(err.Error())
 		return
 	}
-	s.ctxMu.Lock()
-	c := s.uiCtx
-	s.ctxMu.Unlock()
-	if c != nil {
-		c.Toast(fmt.Sprintf("%s: %s", s.TPeek(i18n.KeySnapshotSaved), outPath))
-	}
+	s.showToast(fmt.Sprintf("%s: %s", s.TPeek(i18n.KeySnapshotSaved), outPath))
 }
 
 func (s *AppState) OpenAddStreamModal() {
 	curURL := strings.TrimSpace(s.URLInput.Peek())
-	s.AddStreamURL.Set(curURL)
+	s.StreamModalEditID.Set("")
+	s.StreamModalURL.Set(curURL)
 	if curURL != "" {
-		s.AddStreamName.Set(settings.SuggestStreamName(curURL))
+		s.StreamModalName.Set(settings.SuggestStreamName(curURL))
 	} else {
-		s.AddStreamName.Set("")
+		s.StreamModalName.Set("")
 	}
-	s.AddStreamOpen.Set(true)
+	s.StreamModalTransport.Set(s.Transport.Peek())
+	s.StreamModalOpen.Set(true)
 }
 
-func (s *AppState) CommitAddStream() {
-	rawURL := strings.TrimSpace(s.AddStreamURL.Peek())
+func (s *AppState) OpenEditStreamModal(p settings.StreamPreset) {
+	tr := p.Transport
+	if tr != settings.TransportUDP {
+		tr = settings.TransportTCP
+	}
+	s.StreamModalEditID.Set(p.ID)
+	s.StreamModalName.Set(p.Name)
+	s.StreamModalURL.Set(p.URL)
+	s.StreamModalTransport.Set(tr)
+	s.StreamModalOpen.Set(true)
+}
+
+func (s *AppState) CommitStreamModal() {
+	rawURL := strings.TrimSpace(s.StreamModalURL.Peek())
 	if rawURL == "" {
 		return
 	}
-	name := strings.TrimSpace(s.AddStreamName.Peek())
+	name := strings.TrimSpace(s.StreamModalName.Peek())
 	if name == "" {
 		name = settings.SuggestStreamName(rawURL)
 	}
-	preset := settings.StreamPreset{
-		ID:        fmt.Sprintf("stream-%d", time.Now().UnixNano()),
-		Name:      name,
-		URL:       rawURL,
-		Transport: s.Transport.Peek(),
+	tr := s.StreamModalTransport.Peek()
+	if tr != settings.TransportUDP {
+		tr = settings.TransportTCP
 	}
+	editID := strings.TrimSpace(s.StreamModalEditID.Peek())
+
+	if editID == "" {
+		preset := settings.StreamPreset{
+			ID:        fmt.Sprintf("stream-%d", time.Now().UnixNano()),
+			Name:      name,
+			URL:       rawURL,
+			Transport: tr,
+		}
+		s.Streams.Update(func(list []settings.StreamPreset) []settings.StreamPreset {
+			out := slices.Clone(list)
+			return append(out, preset)
+		})
+		s.URLInput.Set(rawURL)
+		s.Transport.Set(tr)
+		s.StreamModalOpen.Set(false)
+		s.PersistSettings()
+		return
+	}
+
+	var oldPreset settings.StreamPreset
+	var found bool
 	s.Streams.Update(func(list []settings.StreamPreset) []settings.StreamPreset {
 		out := slices.Clone(list)
-		return append(out, preset)
+		for i := range out {
+			if out[i].ID == editID {
+				oldPreset = out[i]
+				found = true
+				out[i].Name = name
+				out[i].URL = rawURL
+				out[i].Transport = tr
+				break
+			}
+		}
+		return out
 	})
-	s.URLInput.Set(rawURL)
-	s.AddStreamOpen.Set(false)
+	s.StreamModalOpen.Set(false)
+	if !found {
+		return
+	}
+
+	if strings.TrimSpace(s.URLInput.Peek()) == strings.TrimSpace(oldPreset.URL) {
+		s.URLInput.Set(rawURL)
+		s.Transport.Set(tr)
+	}
 	s.PersistSettings()
+
+	var renameErr error
+	if s.hooks.Controller != nil {
+		renameErr = s.hooks.Controller.UpdateStreamMetadata(editID, oldPreset.Name, name, oldPreset.URL, rawURL, tr)
+	} else {
+		renameErr = media.RenameStreamRecordDir(s.OutputDir.Peek(), oldPreset.Name, name)
+		for _, pane := range s.Panes.Peek() {
+			if pane.StreamID.Peek() == editID || strings.TrimSpace(pane.URL.Peek()) == strings.TrimSpace(oldPreset.URL) {
+				pane.StreamID.Set(editID)
+				pane.StreamName.Set(name)
+				pane.URL.Set(rawURL)
+				pane.Transport.Set(tr)
+			}
+		}
+	}
+	s.RecentFiles.Set(media.ListRecentRecordings(s.OutputDir.Peek(), 10))
+	if renameErr != nil {
+		msg := fmt.Sprintf("%s: %v", s.TPeek(i18n.KeyRenameDirFailed), renameErr)
+		s.LastError.Set(msg)
+		s.showToast(msg)
+	}
+}
+
+func (s *AppState) RequestDeleteStream(p settings.StreamPreset) {
+	s.DeleteTarget.Set(p)
+	s.DeleteConfirmOpen.Set(true)
+}
+
+func (s *AppState) CancelDeleteStream() {
+	s.DeleteConfirmOpen.Set(false)
+}
+
+func (s *AppState) ConfirmDeleteStream() {
+	target := s.DeleteTarget.Peek()
+	s.DeleteConfirmOpen.Set(false)
+	if target.ID == "" {
+		return
+	}
+	s.DeleteStream(target.ID)
 }
 
 func (s *AppState) DeleteStream(id string) {
@@ -445,6 +1151,12 @@ func (s *AppState) DeleteStream(id string) {
 func (s *AppState) OpenOutputFolder() {
 	if s.hooks.OpenFolder != nil {
 		s.hooks.OpenFolder(s.OutputDir.Peek())
+	}
+}
+
+func (s *AppState) OpenDataFolder() {
+	if s.hooks.OpenFolder != nil {
+		s.hooks.OpenFolder(s.DataDir.Peek())
 	}
 }
 
@@ -499,13 +1211,5 @@ func FormatBytes(b int64) string {
 
 // FormatTimestampNow formats current time using the configured strftime format.
 func FormatTimestampNow(fmtStr string) string {
-	now := time.Now()
-	switch fmtStr {
-	case "%Y/%m/%d %H:%M:%S":
-		return now.Format("2006/01/02 15:04:05")
-	case "%Y-%m-%dT%H:%M:%S":
-		return now.Format("2006-01-02T15:04:05")
-	default:
-		return now.Format("2006-01-02 15:04:05")
-	}
+	return time.Now().Format(settings.TimestampGoLayout(fmtStr))
 }

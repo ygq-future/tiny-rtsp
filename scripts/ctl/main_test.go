@@ -1,8 +1,10 @@
 package main
 
 import (
+	"archive/zip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -94,5 +96,47 @@ func TestCollectGoFilesSkipsOutputDirs(t *testing.T) {
 		if !want[f] {
 			t.Errorf("unexpected collected file %q", f)
 		}
+	}
+}
+
+func TestBuildLDFlagsAndPortableZip(t *testing.T) {
+	stdFlags := buildLDFlags("1.2.3", "windows", "standard")
+	for _, want := range []string{"-H=windowsgui", "internal/app.Version=1.2.3", "internal/app.BuildMode=standard"} {
+		if !strings.Contains(stdFlags, want) {
+			t.Fatalf("standard ldflags missing %q: %s", want, stdFlags)
+		}
+	}
+
+	portFlags := buildLDFlags("1.2.3", "linux", "portable")
+	if strings.Contains(portFlags, "windowsgui") || !strings.Contains(portFlags, "internal/app.BuildMode=portable") {
+		t.Fatalf("unexpected portable ldflags: %s", portFlags)
+	}
+
+	tmp := t.TempDir()
+	wantBin := binaryName
+	if filepath.Base(binaryPath(tmp)) != wantBin && filepath.Base(binaryPath(tmp)) != wantBin+".exe" {
+		t.Fatalf("binaryPath base = %q, want %q[.exe]", filepath.Base(binaryPath(tmp)), wantBin)
+	}
+	binPath := filepath.Join(tmp, "TinyRTSP.exe")
+	if err := os.WriteFile(binPath, []byte("exe-bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(tmp, "portable.zip")
+	if err := writePortableZip(zipPath, binPath); err != nil {
+		t.Fatalf("writePortableZip: %v", err)
+	}
+
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = zr.Close() }()
+
+	names := make(map[string]bool)
+	for _, f := range zr.File {
+		names[f.Name] = true
+	}
+	if !names["TinyRTSP.exe"] || !names["portable"] {
+		t.Fatalf("expected TinyRTSP.exe and portable marker inside zip, got %v", names)
 	}
 }
