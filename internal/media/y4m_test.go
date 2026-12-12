@@ -52,11 +52,9 @@ func TestFrameMailboxY4MAndTripleBufferConcurrency(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = mb.ReadY4MStream(bytes.NewReader(raw), nil)
-	}()
+	})
 
 	consumed := 0
 	done := make(chan struct{})

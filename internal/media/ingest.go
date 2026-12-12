@@ -295,9 +295,7 @@ func (r *IngestRunner) runSingle(ctx context.Context, cfg IngestConfig, stderrRi
 
 	watchdogStop := make(chan struct{})
 	var wdWG sync.WaitGroup
-	wdWG.Add(1)
-	go func() {
-		defer wdWG.Done()
+	wdWG.Go(func() {
 		ticker := time.NewTicker(ingestWatchdogInterval)
 		defer ticker.Stop()
 		for {
@@ -315,8 +313,10 @@ func (r *IngestRunner) runSingle(ctx context.Context, cfg IngestConfig, stderrRi
 				}
 			}
 		}
-	}()
+	})
 
+	// PumpReader only returns on error (never a nil error), so an !errors.Is(io.EOF)
+	// check is sufficient here.
 	pumpErr := r.hub.PumpReader(stdout, func(n int) {
 		if n > 0 {
 			lastByteNs.Store(time.Now().UnixNano())
@@ -336,7 +336,7 @@ func (r *IngestRunner) runSingle(ctx context.Context, cfg IngestConfig, stderrRi
 	if stalled.Load() {
 		return gotAny.Load(), fmt.Errorf("stream stalled for >%s", ingestStallTimeout)
 	}
-	if pumpErr != nil && !errors.Is(pumpErr, io.EOF) {
+	if !errors.Is(pumpErr, io.EOF) {
 		return gotAny.Load(), pumpErr
 	}
 	return gotAny.Load(), waitErr

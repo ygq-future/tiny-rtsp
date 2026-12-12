@@ -348,9 +348,11 @@ func renderTransportDeck(st *AppState) {
 				})
 			}, func() {
 				btn := components.Button(func() string { return "" }, components.ButtonOptions{
-					Variant:  components.ButtonPrimary,
-					Size:     components.ButtonSizeMD,
-					Disabled: func() bool { return !st.FFmpegReady.Get() || (!st.Connected.Get() && strings.TrimSpace(st.URLInput.Get()) == "") },
+					Variant: components.ButtonPrimary,
+					Size:    components.ButtonSizeMD,
+					Disabled: func() bool {
+						return !st.FFmpegReady.Get() || (!st.Connected.Get() && strings.TrimSpace(st.URLInput.Get()) == "")
+					},
 					Tooltip:  func() string { return st.T(i18n.KeyStartRec) },
 					Shortcut: "R",
 					Style:    []s.Attr{s.Gap(7)},

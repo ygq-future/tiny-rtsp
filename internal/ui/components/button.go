@@ -152,11 +152,12 @@ func IconButton[V ui.SVGValue](svg V, iconSize float32, labelFn func() string, o
 		iconSize = 15
 	}
 	attrs := baseButtonStyle(opts)
-	if opts.Size == ButtonSizeXS {
+	switch opts.Size {
+	case ButtonSizeXS:
 		attrs = append(attrs, s.Size(26, 24), s.Padding(0))
-	} else if opts.Size == ButtonSizeMD {
+	case ButtonSizeMD:
 		attrs = append(attrs, s.Size(32, 32), s.Padding(0))
-	} else {
+	default:
 		attrs = append(attrs, s.Size(30, 28), s.Padding(0))
 	}
 

@@ -56,7 +56,7 @@ func FindMonospaceFont() string {
 }
 
 // EscapeDrawtextPath formats a filesystem path for FFmpeg's filtergraph option syntax.
-// Backslashes are normalized to forward slashes and ':' / '\'' are escaped.
+// Backslashes are normalized to forward slashes, and ':' and single quotes are escaped.
 func EscapeDrawtextPath(p string) string {
 	p = strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
 	var b strings.Builder

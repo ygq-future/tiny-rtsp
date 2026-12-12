@@ -77,33 +77,38 @@ func TestTSHubSyncReplayAndNonBlockingDrop(t *testing.T) {
 		t.Fatalf("timed out waiting for PAT+PMT replay")
 	}
 
-	// Slow subscriber must not block fast writer or fast subscriber.
+	// A full slow subscriber queue must drop without blocking ingestion.
 	slowSub, unsubSlow := hub.Subscribe("slow")
 	defer unsubSlow()
+	for i := range maxSubQueue {
+		hub.WriteChunk(makeTestTSPacket(0x101, byte(i)))
+	}
+	if hub.DroppedChunks() == 0 {
+		t.Fatalf("expected slow subscriber to trigger non-blocking drops")
+	}
+
+	// The fast subscriber receives the replayed PAT+PMT header plus maxSubQueue-1
+	// payload chunks; both fit exactly in its bounded queue, so delivery is
+	// deterministic regardless of goroutine scheduling.
 	fastSub, unsubFast := hub.Subscribe("fast")
 	defer unsubFast()
 
 	var wg sync.WaitGroup
-	wg.Add(1)
 	var fastReceived int
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for range fastSub.Ch() {
 			fastReceived++
 		}
-	}()
+	})
 
-	for i := range 200 {
+	for i := range maxSubQueue - 1 {
 		hub.WriteChunk(makeTestTSPacket(0x101, byte(i)))
 	}
 	unsubFast()
 	wg.Wait()
 
-	if fastReceived < 200 {
-		t.Fatalf("expected fast subscriber to receive >=200 chunks, got %d", fastReceived)
-	}
-	if hub.DroppedChunks() == 0 {
-		t.Fatalf("expected slow subscriber to trigger non-blocking drops")
+	if got, want := fastReceived, maxSubQueue; got != want {
+		t.Fatalf("expected fast subscriber to receive %d chunks, got %d", want, got)
 	}
 	_ = slowSub
 }

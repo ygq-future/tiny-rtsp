@@ -45,16 +45,29 @@ Built with pure Go (`CGO_ENABLED=0`, `-tags mygo_nowebview`) using the [MyGo 1.0
 ## Build & Test
 
 ```bash
-# Run race-enabled unit, UI, and real FFmpeg integration tests
-go test -race -v ./...
+# Restore locked dependencies
+go mod download
+
+# Build the native Windows GUI binary into out/bin/ (VERSION injected via -ldflags)
+go run ./scripts/ctl build
+
+# Run unit, UI, and real FFmpeg integration tests (coverage -> out/coverage/)
+go run ./scripts/ctl test
 
 # Regenerate monochrome PNG, ICO, embedded UI assets, and Windows .syso icon resources
 go run ./scripts/ctl icons
 
-# Build native binaries (Windows uses -H=windowsgui + embedded .syso app icon)
-go run ./scripts/ctl build -os linux -arch amd64 -out out/tiny-rtsp
-go run ./scripts/ctl build -os windows -arch amd64 -out out/tiny-rtsp.exe
-go run ./scripts/ctl build -os darwin -arch arm64 -out out/tiny-rtsp-darwin-arm64
+# Package standalone exe + portable zip + SHA256SUMS into out/dist/
+go run ./scripts/ctl pack
+
+# Unified Quality Gate: format, mod, vet, gopls, golangci-lint, tests, build, version parity
+go run ./scripts/ctl quality
+```
+
+Quality tooling is pinned to `gopls v0.23.0` and `golangci-lint v2.15.0` (see [docs/quality.md](docs/quality.md)). Enable local hooks after cloning:
+
+```bash
+git config core.hooksPath .githooks   # pre-commit: full quality gate; commit-msg: Conventional Commits
 ```
 
 > **Portable Mode**: Place an empty `portable` file next to the `tiny-rtsp` executable to store `settings.json`, `logs/`, and `recordings/` inside `<exe-dir>/data/`.

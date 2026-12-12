@@ -196,14 +196,12 @@ func (a *AudioMonitor) runOnce(ctx context.Context, ffmpegPath string) error {
 	}
 
 	var pipeWG sync.WaitGroup
-	pipeWG.Add(1)
-	go func() {
-		defer pipeWG.Done()
+	pipeWG.Go(func() {
 		_ = PipeSubscriber(sub, stdin, nil)
 		if procCtx.Err() == nil {
 			procCancel()
 		}
-	}()
+	})
 
 	dec := newPCMPipeDecoder(stdout)
 	player := audio.NewPlayer(dec)

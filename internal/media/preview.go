@@ -175,15 +175,13 @@ func (p *PreviewRunner) runOnce(ctx context.Context, ffmpegPath string, maxHeigh
 
 	// Feed MPEG-TS chunks into preview FFmpeg stdin.
 	var pipeWG sync.WaitGroup
-	pipeWG.Add(1)
-	go func() {
-		defer pipeWG.Done()
+	pipeWG.Go(func() {
 		_ = PipeSubscriber(sub, stdin, nil)
 		// If subscriber closed or pipe failed, ensure subprocess terminates if context alive.
 		if procCtx.Err() == nil {
 			procCancel()
 		}
-	}()
+	})
 
 	// Decode Y4M frames into zero-alloc triple-buffer mailbox.
 	readErr := p.mailbox.ReadY4MStream(stdout, func(w, h int) {

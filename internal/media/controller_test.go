@@ -349,4 +349,3 @@ func TestControllerSegmentedMP4(t *testing.T) {
 		t.Fatalf("expected non-empty segmented MP4 file, got %+v", files)
 	}
 }
-

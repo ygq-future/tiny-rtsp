@@ -330,7 +330,8 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 	r.mu.Unlock()
 
 	// Do NOT pass ctx directly to CommandContext so we can gracefully flush stdin on Stop().
-	procCtx, procCancel := context.WithCancel(context.Background())
+	// WithoutCancel keeps ctx values while preventing premature FFmpeg teardown.
+	procCtx, procCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer procCancel()
 
 	cmd := exec.CommandContext(procCtx, cfg.FFmpegPath, args...)
@@ -358,20 +359,16 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 	srtStop := make(chan struct{})
 	var srtWG sync.WaitGroup
 	if cfg.TimestampEnabled && cfg.TimestampMode == settings.TimestampCopySRT {
-		srtWG.Add(1)
-		go func() {
-			defer srtWG.Done()
+		srtWG.Go(func() {
 			runSRTTimestampLoop(srtStop, cfg, singleTarget, now)
-		}()
+		})
 	}
 
 	// Retention cleanup ticker while recording.
 	retStop := make(chan struct{})
 	var retWG sync.WaitGroup
 	if cfg.MaxRetentionFiles > 0 {
-		retWG.Add(1)
-		go func() {
-			defer retWG.Done()
+		retWG.Go(func() {
 			ticker := time.NewTicker(15 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -383,7 +380,7 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 					_ = PruneOldRecordings(cfg.OutputDir, cfg.MaxRetentionFiles, activeFile)
 				}
 			}
-		}()
+		})
 	}
 
 	pipeDone := make(chan error, 1)
@@ -397,20 +394,24 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 	}()
 
 	var waitErr error
+	var pipeErr error
 	select {
 	case waitErr = <-waitDone:
 		unsub()
-		<-pipeDone
+		pipeErr = <-pipeDone
 	case <-ctx.Done():
 		// Gracefully close stdin via unsub() so FFmpeg flushes moof/trailer before exit.
 		unsub()
-		<-pipeDone
+		pipeErr = <-pipeDone
 		select {
 		case waitErr = <-waitDone:
 		case <-time.After(4 * time.Second):
 			procCancel()
 			waitErr = <-waitDone
 		}
+	}
+	if pipeErr != nil && ctx.Err() == nil && r.logger != nil {
+		r.logger.Warnf("recorder pipe stopped: %v", pipeErr)
 	}
 
 	close(srtStop)
@@ -468,10 +469,7 @@ func runSRTTimestampLoop(stop <-chan struct{}, cfg RecordConfig, singleTarget st
 			return
 		}
 		cueIdx++
-		rel := now.Sub(segStart)
-		if rel < 0 {
-			rel = 0
-		}
+		rel := max(now.Sub(segStart), 0)
 		startTC := formatSRTDuration(rel)
 		endTC := formatSRTDuration(rel + time.Second)
 		_, _ = fmt.Fprintf(curSRTFile, "%d\n%s --> %s\n%s\n\n", cueIdx, startTC, endTC, now.Format(goFmt))
@@ -491,10 +489,7 @@ func runSRTTimestampLoop(stop <-chan struct{}, cfg RecordConfig, singleTarget st
 }
 
 func formatSRTDuration(d time.Duration) string {
-	totalMs := int(d.Milliseconds())
-	if totalMs < 0 {
-		totalMs = 0
-	}
+	totalMs := max(int(d.Milliseconds()), 0)
 	ms := totalMs % 1000
 	totalSec := totalMs / 1000
 	s := totalSec % 60

@@ -252,7 +252,7 @@ func PipeSubscriber(sub *TSSubscriber, w io.WriteCloser, onWrite func(int)) erro
 }
 
 func findTSSyncOffset(buf []byte) int {
-	for i := 0; i < len(buf); i++ {
+	for i := range len(buf) {
 		if buf[i] != tsSyncByte {
 			continue
 		}
@@ -344,10 +344,10 @@ func parsePMTPIDFromPAT(pkt []byte) uint16 {
 
 // BitrateTracker computes smoothed bytes-per-second over a sliding 1-second window.
 type BitrateTracker struct {
-	mu       sync.Mutex
-	lastTime time.Time
+	mu        sync.Mutex
+	lastTime  time.Time
 	lastBytes uint64
-	bps      uint64
+	bps       uint64
 }
 
 func (b *BitrateTracker) Sample(totalBytes uint64, now time.Time) uint64 {
