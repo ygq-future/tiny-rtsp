@@ -43,63 +43,163 @@ func renderSidebar(st *AppState) {
 				s.BorderColor(s.Palette.Border),
 				theme.ColorTransition,
 			).Children(func() {
-				// Streams Section
-				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(10, 10)).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Margin(0, 0, theme.Spacing.SM, 0)).Children(func() {
-						ui.Text(func() string { return st.T(i18n.KeyStreamsHeader) }).Style(theme.SectionHeading, s.Grow(1))
-						components.IconButton(icons.Plus, 14, func() string { return st.T(i18n.KeyAddStream) }, components.ButtonOptions{
-							Variant: components.ButtonTitleBar,
-							Size:    components.ButtonSizeXS,
-							Tooltip: func() string { return st.T(i18n.KeyAddStream) },
-						}).OnClick(st.OpenAddStreamModal)
-					})
+				// Streams Section (docks at top when collapsed)
+				ui.Column().
+					Label("streams-section").
+					Style(
+						s.Width(s.Fill),
+						s.Grow(1),
+						s.MinHeight(0),
+						s.Padding(10, 10),
+						s.When(func() bool { return !st.StreamsExpanded.Get() }, s.Grow(0), s.Shrink(0)),
+						theme.SectionCollapseTransition,
+					).
+					Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.Spacing.XS)).Children(func() {
+							toggleBtn := ui.ButtonBase().
+								Label(func() string { return st.T(i18n.KeyToggleStreamsSection) }).
+								Style(
+									s.Grow(1),
+									s.MinWidth(0),
+									s.Align(s.Center),
+									s.Gap(4),
+									s.Padding(2, 4),
+									s.Radius(theme.Radius.SM),
+									s.Cursor(s.CursorPointer),
+									theme.ColorTransition,
+									s.Hover(s.Background(s.Palette.SurfaceHover)),
+								).
+								OnClick(st.ToggleStreamsSection).
+								Children(func() {
+									ui.Icon(icons.ChevronDown).Style(
+										s.Size(12, 12),
+										s.TextColor(s.Palette.TextMuted),
+										theme.SectionCollapseTransition,
+										s.When(func() bool { return !st.StreamsExpanded.Get() }, s.Rotate(-90)),
+									)
+									ui.Text(func() string { return st.T(i18n.KeyStreamsHeader) }).Style(theme.SectionHeading, s.NoWrap(true))
+								})
+							components.AttachTooltip(toggleBtn, func() string { return st.T(i18n.KeyToggleStreamsSection) }, "")
 
-					ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-						ui.Show(func() bool { return len(st.Streams.Get()) == 0 }, func() {
-							ui.Text(func() string { return st.T(i18n.KeyStreamsEmpty) }).Style(
-								s.FontSize(theme.Typography.SizeSM),
-								s.TextColor(s.Palette.TextMuted),
-								s.Padding(12, 4),
-							)
-						}, func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(theme.Spacing.XS)).Children(func() {
-								ui.For(st.Streams, func(p settings.StreamPreset) string { return p.ID }, func(p settings.StreamPreset) {
-									renderStreamItem(st, p)
+							components.IconButton(icons.Plus, 14, func() string { return st.T(i18n.KeyAddStream) }, components.ButtonOptions{
+								Variant: components.ButtonTitleBar,
+								Size:    components.ButtonSizeXS,
+								Tooltip: func() string { return st.T(i18n.KeyAddStream) },
+							}).OnClick(st.OpenAddStreamModal)
+						})
+
+						ui.Box().
+							Label("streams-section-body").
+							IgnoreInput(func() bool { return !st.StreamsExpanded.Get() }).
+							AccessHidden(func() bool { return !st.StreamsExpanded.Get() }).
+							Style(
+								s.Width(s.Fill),
+								s.Grow(1),
+								s.MinHeight(0),
+								s.Overflow(s.Clip),
+								s.Opacity(1),
+								s.Margin(theme.Spacing.SM, 0, 0, 0),
+								s.When(func() bool { return !st.StreamsExpanded.Get() }, s.Grow(0), s.Height(0), s.Opacity(0), s.Margin(0)),
+								theme.SectionCollapseTransition,
+							).
+							Children(func() {
+								ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+									ui.Show(func() bool { return len(st.Streams.Get()) == 0 }, func() {
+										ui.Text(func() string { return st.T(i18n.KeyStreamsEmpty) }).Style(
+											s.FontSize(theme.Typography.SizeSM),
+											s.TextColor(s.Palette.TextMuted),
+											s.Padding(12, 4),
+										)
+									}, func() {
+										ui.Column().Style(s.Width(s.Fill), s.Gap(theme.Spacing.XS)).Children(func() {
+											ui.For(st.Streams, func(p settings.StreamPreset) string { return p.ID }, func(p settings.StreamPreset) {
+												renderStreamItem(st, p)
+											})
+										})
+									})
 								})
 							})
-						})
 					})
-				})
 
 				ui.Divider()
 
-				// Recent Recordings Section
-				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(10, 10)).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Margin(0, 0, theme.Spacing.SM, 0)).Children(func() {
-						ui.Text(func() string { return st.T(i18n.KeyRecentHeader) }).Style(theme.SectionHeading, s.Grow(1))
-						components.IconButton(icons.Folder, 14, func() string { return st.T(i18n.KeyOpenFolder) }, components.ButtonOptions{
-							Variant: components.ButtonTitleBar,
-							Size:    components.ButtonSizeXS,
-							Tooltip: func() string { return st.T(i18n.KeyOpenFolder) },
-						}).OnClick(st.OpenOutputFolder)
-					})
+				// Recent Recordings Section (docks cleanly to bottom when collapsed)
+				ui.Column().
+					Label("recent-section").
+					Style(
+						s.Width(s.Fill),
+						s.Grow(1),
+						s.MinHeight(0),
+						s.Padding(10, 10),
+						s.When(func() bool { return !st.RecentExpanded.Get() }, s.Grow(0), s.Shrink(0)),
+						theme.SectionCollapseTransition,
+					).
+					Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(theme.Spacing.XS)).Children(func() {
+							toggleBtn := ui.ButtonBase().
+								Label(func() string { return st.T(i18n.KeyToggleRecentSection) }).
+								Style(
+									s.Grow(1),
+									s.MinWidth(0),
+									s.Align(s.Center),
+									s.Gap(4),
+									s.Padding(2, 4),
+									s.Radius(theme.Radius.SM),
+									s.Cursor(s.CursorPointer),
+									theme.ColorTransition,
+									s.Hover(s.Background(s.Palette.SurfaceHover)),
+								).
+								OnClick(st.ToggleRecentSection).
+								Children(func() {
+									ui.Icon(icons.ChevronDown).Style(
+										s.Size(12, 12),
+										s.TextColor(s.Palette.TextMuted),
+										theme.SectionCollapseTransition,
+										s.When(func() bool { return !st.RecentExpanded.Get() }, s.Rotate(-90)),
+									)
+									ui.Text(func() string { return st.T(i18n.KeyRecentHeader) }).Style(theme.SectionHeading, s.NoWrap(true))
+								})
+							components.AttachTooltip(toggleBtn, func() string { return st.T(i18n.KeyToggleRecentSection) }, "")
 
-					ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-						ui.Show(func() bool { return len(st.RecentFiles.Get()) == 0 }, func() {
-							ui.Text(func() string { return st.T(i18n.KeyRecentEmpty) }).Style(
-								s.FontSize(theme.Typography.SizeSM),
-								s.TextColor(s.Palette.TextMuted),
-								s.Padding(12, 4),
-							)
-						}, func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(theme.Spacing.XS)).Children(func() {
-								ui.For(st.RecentFiles, func(f media.RecordingFile) string { return f.Path }, func(f media.RecordingFile) {
-									renderRecordingItem(st, f)
+							components.IconButton(icons.Folder, 14, func() string { return st.T(i18n.KeyOpenFolder) }, components.ButtonOptions{
+								Variant: components.ButtonTitleBar,
+								Size:    components.ButtonSizeXS,
+								Tooltip: func() string { return st.T(i18n.KeyOpenFolder) },
+							}).OnClick(st.OpenOutputFolder)
+						})
+
+						ui.Box().
+							Label("recent-section-body").
+							IgnoreInput(func() bool { return !st.RecentExpanded.Get() }).
+							AccessHidden(func() bool { return !st.RecentExpanded.Get() }).
+							Style(
+								s.Width(s.Fill),
+								s.Grow(1),
+								s.MinHeight(0),
+								s.Overflow(s.Clip),
+								s.Opacity(1),
+								s.Margin(theme.Spacing.SM, 0, 0, 0),
+								s.When(func() bool { return !st.RecentExpanded.Get() }, s.Grow(0), s.Height(0), s.Opacity(0), s.Margin(0)),
+								theme.SectionCollapseTransition,
+							).
+							Children(func() {
+								ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+									ui.Show(func() bool { return len(st.RecentFiles.Get()) == 0 }, func() {
+										ui.Text(func() string { return st.T(i18n.KeyRecentEmpty) }).Style(
+											s.FontSize(theme.Typography.SizeSM),
+											s.TextColor(s.Palette.TextMuted),
+											s.Padding(12, 4),
+										)
+									}, func() {
+										ui.Column().Style(s.Width(s.Fill), s.Gap(theme.Spacing.XS)).Children(func() {
+											ui.For(st.RecentFiles, func(f media.RecordingFile) string { return f.Path }, func(f media.RecordingFile) {
+												renderRecordingItem(st, f)
+											})
+										})
+									})
 								})
 							})
-						})
 					})
-				})
 			})
 		})
 }
@@ -292,6 +392,14 @@ func renderStreamModal(st *AppState) {
 				{Value: settings.TransportTCP, Label: func() string { return "TCP" }},
 				{Value: settings.TransportUDP, Label: func() string { return "UDP" }},
 			}, func() string { return st.T(i18n.KeyStreamTransport) }, nil)
+		})
+
+		ui.Show(func() bool { return strings.TrimSpace(st.StreamModalError.Get()) != "" }, func() {
+			ui.Text(st.StreamModalError).Style(
+				s.Width(s.Fill),
+				s.FontSize(theme.Typography.SizeSM),
+				s.TextColor(s.Palette.Danger),
+			)
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(theme.Spacing.SM)).Children(func() {

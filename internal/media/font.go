@@ -79,7 +79,7 @@ func EscapeDrawtextPath(p string) string {
 // escaping layer before expanding %{localtime:...} on ':').
 func EscapeDrawtextTimeFormat(fmtStr string) string {
 	if strings.TrimSpace(fmtStr) == "" {
-		fmtStr = settings.SupportedFormats[0]
+		fmtStr = settings.DefaultTimestampFormat
 	}
 	return strings.ReplaceAll(fmtStr, ":", `\\\:`)
 }

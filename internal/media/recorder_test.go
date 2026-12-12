@@ -32,7 +32,7 @@ func TestSanitizeStreamName(t *testing.T) {
 func TestBuildRecordPlanModes(t *testing.T) {
 	now := time.Date(2026, 12, 11, 1, 2, 3, 0, time.UTC)
 
-	// 1. Burn-in single MP4 -> stages to <stream>/<date>/*.recording.mkv and finalizes to .mp4
+	// 1. Burn-in + 1080p cap single MP4 -> stages to <stream>/<date>/*.recording.mkv and finalizes to .mp4
 	plan := buildRecordPlan(RecordConfig{
 		FFmpegPath:        "ffmpeg",
 		Caps:              Capabilities{Drawtext: true, SupportsFPSMode: true, Encoders: []string{"libx264"}},
@@ -43,8 +43,8 @@ func TestBuildRecordPlanModes(t *testing.T) {
 		TimestampEnabled:  true,
 		TimestampMode:     settings.TimestampBurnIn,
 		TimestampPosition: settings.PosBottomLeft,
-		TimestampFormat:   "%Y-%m-%d %H:%M:%S",
 		TimestampFontSize: 24,
+		MaxHeight:         1080,
 		Encoder:           settings.EncoderAuto,
 		RecordAudio:       true,
 		FontFile:          "/usr/share/fonts/test.ttf",
@@ -58,11 +58,11 @@ func TestBuildRecordPlanModes(t *testing.T) {
 	joined := strings.Join(plan.args, " ")
 	for _, want := range []string{
 		"-progress pipe:1",
-		"-vf drawtext=",
+		"scale=-2:'min(ih,1080)':flags=lanczos,drawtext=",
 		"-fps_mode vfr",
 		"-c:v libx264",
-		"-crf 27",
-		"-maxrate 1500k",
+		"-crf 22",
+		"-maxrate 4500k",
 		"-c:a copy",
 		"-f matroska",
 	} {
@@ -74,7 +74,7 @@ func TestBuildRecordPlanModes(t *testing.T) {
 		t.Fatalf("must not emit fragmented empty_moov movflags: %s", joined)
 	}
 
-	// 2. Copy + SRT segmented MKV
+	// 2. Copy + SRT segmented MKV at Native quality (MaxHeight == 0)
 	plan2 := buildRecordPlan(RecordConfig{
 		FFmpegPath:       "ffmpeg",
 		Caps:             Capabilities{Drawtext: true, SupportsFPSMode: false, Encoders: []string{"libx264"}},
@@ -84,6 +84,7 @@ func TestBuildRecordPlanModes(t *testing.T) {
 		SegmentMinutes:   30,
 		TimestampEnabled: true,
 		TimestampMode:    settings.TimestampCopySRT,
+		MaxHeight:        0,
 		RecordAudio:      false,
 	}, now)
 	if !plan2.segmented || plan2.livePath != "" {
@@ -95,6 +96,27 @@ func TestBuildRecordPlanModes(t *testing.T) {
 	wantPattern := filepath.Join("/tmp/rec", "gate_cam_1", "%Y-%m-%d", "gate_cam_1_%Y-%m-%d_%H-%M-%S.mkv")
 	if plan2.args[len(plan2.args)-1] != wantPattern {
 		t.Fatalf("pattern = %q, want %q", plan2.args[len(plan2.args)-1], wantPattern)
+	}
+
+	// 3. 720p Quality Limit without burn-in still applies Lanczos scaling + sharp CRF 22 re-encode
+	plan3 := buildRecordPlan(RecordConfig{
+		FFmpegPath:       "ffmpeg",
+		Caps:             Capabilities{Drawtext: true, SupportsFPSMode: true, Encoders: []string{"libx264"}},
+		OutputDir:        "/tmp/rec",
+		StreamName:       "cam720",
+		Container:        settings.ContainerMKV,
+		TimestampEnabled: false,
+		MaxHeight:        720,
+		RecordAudio:      true,
+	}, now)
+	joined3 := strings.Join(plan3.args, " ")
+	for _, want := range []string{"scale=-2:'min(ih,720)':flags=lanczos", "-crf 22", "-maxrate 2800k"} {
+		if !strings.Contains(joined3, want) {
+			t.Fatalf("expected %q in 720p plan: %s", want, joined3)
+		}
+	}
+	if strings.Contains(joined3, "-c:v copy") || strings.Contains(joined3, "drawtext=") {
+		t.Fatalf("unexpected copy/drawtext in scale-only 720p plan: %s", joined3)
 	}
 }
 
@@ -175,9 +197,8 @@ func TestSRTTimestampLoopAndRecursivePrune(t *testing.T) {
 	go func() {
 		defer close(done)
 		runSRTTimestampLoop(stop, RecordConfig{
-			OutputDir:       root,
-			StreamName:      "cam",
-			TimestampFormat: "%Y-%m-%d %H:%M:%S",
+			OutputDir:  root,
+			StreamName: "cam",
 		}, stagingVid, time.Now())
 	}()
 

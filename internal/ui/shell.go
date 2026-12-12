@@ -46,6 +46,18 @@ func ShellView(st *AppState) func() {
 		ui.Watch(st.CloseToTray.Get, func(_, _ bool) { st.PersistSettings() })
 		ui.Watch(st.PausePreviewBg.Get, func(_, _ bool) { st.PersistSettings() })
 
+		// Clear stream modal inline validation error when inputs change.
+		ui.Watch(st.StreamModalName.Get, func(_, _ string) {
+			if st.StreamModalError.Peek() != "" {
+				st.StreamModalError.Set("")
+			}
+		})
+		ui.Watch(st.StreamModalURL.Get, func(_, _ string) {
+			if st.StreamModalError.Peek() != "" {
+				st.StreamModalError.Set("")
+			}
+		})
+
 		// Pause preview decoder & release GPU/CPU buffers whenever window is hidden/minimized.
 		ui.Watch(func() bool { return c.WindowHidden().Get() }, func(hidden, _ bool) {
 			st.WindowHidden.Set(hidden)
@@ -67,10 +79,7 @@ func ShellView(st *AppState) func() {
 			}
 		})
 		ui.Shortcut(0, ui.KeyS, st.SaveSnapshot)
-		ui.Shortcut(ui.Cmd, ui.KeyB, func() {
-			st.SidebarOpen.Update(func(v bool) bool { return !v })
-			st.PersistSettings()
-		})
+		ui.Shortcut(ui.Cmd, ui.KeyB, st.ToggleSidebar)
 		ui.Shortcut(ui.Cmd, ui.KeyComma, func() {
 			st.SettingsOpen.Update(func(v bool) bool { return !v })
 		})

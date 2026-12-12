@@ -63,6 +63,9 @@ type PaneState struct {
 	Muted          *ui.Signal[bool]
 	HasFrame       *ui.Signal[bool]
 	LastError      *ui.Signal[string]
+	Zoom           *ui.Signal[float32]
+	PanX           *ui.Signal[float32]
+	PanY           *ui.Signal[float32]
 }
 
 func newBlankBitmap() *ui.Bitmap {
@@ -101,7 +104,17 @@ func newPaneState(id, streamID, name, rawURL string, trans settings.Transport) *
 		Muted:          ui.NewSignal(true),
 		HasFrame:       ui.NewSignal(false),
 		LastError:      ui.NewSignal(""),
+		Zoom:           ui.NewSignal[float32](1.0),
+		PanX:           ui.NewSignal[float32](0.5),
+		PanY:           ui.NewSignal[float32](0.5),
 	}
+}
+
+// ResetZoom resets preview magnification to 1:1 centered view.
+func (p *PaneState) ResetZoom() {
+	p.Zoom.Set(1.0)
+	p.PanX.Set(0.5)
+	p.PanY.Set(0.5)
 }
 
 func (p *PaneState) applyTelemetry(pt media.PaneTelemetry) {
@@ -124,8 +137,9 @@ func (p *PaneState) applyTelemetry(pt media.PaneTelemetry) {
 	p.Muted.Set(pt.Muted)
 	p.LastError.Set(pt.LastError)
 
-	if !pt.PreviewActive && (!pt.Connected || pt.BackgroundShed) {
+	if !pt.Connected || (!pt.PreviewActive && pt.BackgroundShed) {
 		p.HasFrame.Set(false)
+		p.ResetZoom()
 	}
 }
 
@@ -150,11 +164,13 @@ type AppState struct {
 	localPaneSeq   atomic.Uint64
 
 	// Appearance & Shell
-	ThemeMode    *ui.Signal[settings.ThemeMode]
-	SystemDark   *ui.Signal[bool]
-	Lang         *ui.Signal[settings.Language]
-	SidebarOpen  *ui.Signal[bool]
-	SettingsOpen *ui.Signal[bool]
+	ThemeMode       *ui.Signal[settings.ThemeMode]
+	SystemDark      *ui.Signal[bool]
+	Lang            *ui.Signal[settings.Language]
+	SidebarOpen     *ui.Signal[bool]
+	StreamsExpanded *ui.Signal[bool]
+	RecentExpanded  *ui.Signal[bool]
+	SettingsOpen    *ui.Signal[bool]
 
 	// Add / Edit Stream Modal
 	StreamModalOpen      *ui.Signal[bool]
@@ -162,6 +178,7 @@ type AppState struct {
 	StreamModalName      *ui.Signal[string]
 	StreamModalURL       *ui.Signal[string]
 	StreamModalTransport *ui.Signal[settings.Transport]
+	StreamModalError     *ui.Signal[string]
 
 	// Delete Stream Confirmation Modal
 	DeleteConfirmOpen *ui.Signal[bool]
@@ -181,7 +198,6 @@ type AppState struct {
 	TimestampEnabled  *ui.Signal[bool]
 	TimestampMode     *ui.Signal[settings.TimestampMode]
 	TimestampPosition *ui.Signal[settings.TimestampPosition]
-	TimestampFormat   *ui.Signal[string]
 	TimestampFontSize *ui.Signal[int]
 	Encoder           *ui.Signal[settings.EncoderMode]
 	PreviewMaxHeight  *ui.Signal[int]
@@ -239,12 +255,15 @@ func NewAppState(cfg settings.Settings, version string, ffmpegReady bool, hooks 
 		SystemDark:           ui.NewSignal(true),
 		Lang:                 ui.NewSignal(cfg.Language),
 		SidebarOpen:          ui.NewSignal(cfg.SidebarOpen),
+		StreamsExpanded:      ui.NewSignal(true),
+		RecentExpanded:       ui.NewSignal(true),
 		SettingsOpen:         ui.NewSignal(false),
 		StreamModalOpen:      ui.NewSignal(false),
 		StreamModalEditID:    ui.NewSignal(""),
 		StreamModalName:      ui.NewSignal(""),
 		StreamModalURL:       ui.NewSignal(""),
 		StreamModalTransport: ui.NewSignal(cfg.Transport),
+		StreamModalError:     ui.NewSignal(""),
 		DeleteConfirmOpen:    ui.NewSignal(false),
 		DeleteTarget:         ui.NewSignal(settings.StreamPreset{}),
 		URLInput:             ui.NewSignal(cfg.LastURL),
@@ -258,7 +277,6 @@ func NewAppState(cfg settings.Settings, version string, ffmpegReady bool, hooks 
 		TimestampEnabled:     ui.NewSignal(cfg.TimestampEnabled),
 		TimestampMode:        ui.NewSignal(cfg.TimestampMode),
 		TimestampPosition:    ui.NewSignal(cfg.TimestampPosition),
-		TimestampFormat:      ui.NewSignal(cfg.TimestampFormat),
 		TimestampFontSize:    ui.NewSignal(cfg.TimestampFontSize),
 		Encoder:              ui.NewSignal(cfg.Encoder),
 		PreviewMaxHeight:     ui.NewSignal(cfg.PreviewMaxHeight),
@@ -285,7 +303,7 @@ func NewAppState(cfg settings.Settings, version string, ffmpegReady bool, hooks 
 		FFmpegReady:          ui.NewSignal(ffmpegReady),
 		HWEncoder:            ui.NewSignal("libx264"),
 		LastError:            ui.NewSignal(""),
-		ClockText:            ui.NewSignal(FormatTimestampNow(cfg.TimestampFormat)),
+		ClockText:            ui.NewSignal(FormatTimestampNow()),
 	}
 	return st
 }
@@ -320,7 +338,7 @@ func (s *AppState) runClockLoop(stop <-chan struct{}) {
 			return
 		case <-ticker.C:
 			s.Post(func() {
-				next := FormatTimestampNow(s.TimestampFormat.Peek())
+				next := FormatTimestampNow()
 				if s.ClockText.Peek() != next {
 					s.ClockText.Set(next)
 				}
@@ -480,7 +498,7 @@ func (s *AppState) applyTelemetryOnMain(tel media.Telemetry) {
 	s.HWEncoder.Set(tel.HWEncoder)
 	s.LastError.Set(tel.LastError)
 	s.RecentFiles.Set(tel.RecentFiles)
-	s.ClockText.Set(FormatTimestampNow(s.TimestampFormat.Peek()))
+	s.ClockText.Set(FormatTimestampNow())
 
 	if !tel.PreviewActive && (!tel.Connected || tel.BackgroundShed) {
 		s.HasFrame.Set(false)
@@ -555,7 +573,6 @@ func (s *AppState) SnapshotSettings() settings.Settings {
 		TimestampEnabled:         s.TimestampEnabled.Peek(),
 		TimestampMode:            s.TimestampMode.Peek(),
 		TimestampPosition:        s.TimestampPosition.Peek(),
-		TimestampFormat:          s.TimestampFormat.Peek(),
 		TimestampFontSize:        s.TimestampFontSize.Peek(),
 		Encoder:                  s.Encoder.Peek(),
 		PreviewMaxHeight:         s.PreviewMaxHeight.Peek(),
@@ -695,6 +712,7 @@ func (s *AppState) ConnectPreset(p settings.StreamPreset) {
 		active.Connected.Set(true)
 		active.ConnState.Set(media.StateLive)
 		active.PreviewPaused.Set(false)
+		active.ResetZoom()
 	case len(s.Panes.Peek()) < media.MaxPanes:
 		pane := s.addOrReuseLocalPane(p.ID, p.Name, p.URL, p.Transport, false)
 		if pane != nil {
@@ -1010,9 +1028,41 @@ func (s *AppState) SaveSnapshot() {
 	s.showToast(fmt.Sprintf("%s: %s", s.TPeek(i18n.KeySnapshotSaved), outPath))
 }
 
+// ToggleSidebar toggles the left sidebar and restores collapsed sections when reopening.
+func (s *AppState) ToggleSidebar() {
+	opening := !s.SidebarOpen.Peek()
+	if opening && !s.StreamsExpanded.Peek() && !s.RecentExpanded.Peek() {
+		s.StreamsExpanded.Set(true)
+		s.RecentExpanded.Set(true)
+	}
+	s.SidebarOpen.Set(opening)
+	s.PersistSettings()
+}
+
+// ToggleStreamsSection collapses/expands the top Streams section, auto-hiding the sidebar if both collapse.
+func (s *AppState) ToggleStreamsSection() {
+	next := !s.StreamsExpanded.Peek()
+	s.StreamsExpanded.Set(next)
+	if !next && !s.RecentExpanded.Peek() && s.SidebarOpen.Peek() {
+		s.SidebarOpen.Set(false)
+		s.PersistSettings()
+	}
+}
+
+// ToggleRecentSection collapses/expands the bottom Recent Recordings section, auto-hiding the sidebar if both collapse.
+func (s *AppState) ToggleRecentSection() {
+	next := !s.RecentExpanded.Peek()
+	s.RecentExpanded.Set(next)
+	if !next && !s.StreamsExpanded.Peek() && s.SidebarOpen.Peek() {
+		s.SidebarOpen.Set(false)
+		s.PersistSettings()
+	}
+}
+
 func (s *AppState) OpenAddStreamModal() {
 	curURL := strings.TrimSpace(s.URLInput.Peek())
 	s.StreamModalEditID.Set("")
+	s.StreamModalError.Set("")
 	s.StreamModalURL.Set(curURL)
 	if curURL != "" {
 		s.StreamModalName.Set(settings.SuggestStreamName(curURL))
@@ -1029,6 +1079,7 @@ func (s *AppState) OpenEditStreamModal(p settings.StreamPreset) {
 		tr = settings.TransportTCP
 	}
 	s.StreamModalEditID.Set(p.ID)
+	s.StreamModalError.Set("")
 	s.StreamModalName.Set(p.Name)
 	s.StreamModalURL.Set(p.URL)
 	s.StreamModalTransport.Set(tr)
@@ -1037,10 +1088,23 @@ func (s *AppState) OpenEditStreamModal(p settings.StreamPreset) {
 
 func (s *AppState) CommitStreamModal() {
 	rawURL := strings.TrimSpace(s.StreamModalURL.Peek())
-	if rawURL == "" {
+	name := strings.TrimSpace(s.StreamModalName.Peek())
+	editID := strings.TrimSpace(s.StreamModalEditID.Peek())
+
+	if err := settings.ValidateStreamPreset(s.Streams.Peek(), editID, name, rawURL); err != nil {
+		switch {
+		case errors.Is(err, settings.ErrStreamURLEmpty):
+			s.StreamModalError.Set(s.TPeek(i18n.KeyStreamURLEmpty))
+		case errors.Is(err, settings.ErrStreamDuplicateName):
+			s.StreamModalError.Set(s.TPeek(i18n.KeyStreamDuplicateName))
+		case errors.Is(err, settings.ErrStreamDuplicateURL):
+			s.StreamModalError.Set(s.TPeek(i18n.KeyStreamDuplicateURL))
+		default:
+			s.StreamModalError.Set(err.Error())
+		}
 		return
 	}
-	name := strings.TrimSpace(s.StreamModalName.Peek())
+	s.StreamModalError.Set("")
 	if name == "" {
 		name = settings.SuggestStreamName(rawURL)
 	}
@@ -1048,7 +1112,6 @@ func (s *AppState) CommitStreamModal() {
 	if tr != settings.TransportUDP {
 		tr = settings.TransportTCP
 	}
-	editID := strings.TrimSpace(s.StreamModalEditID.Peek())
 
 	if editID == "" {
 		preset := settings.StreamPreset{
@@ -1209,7 +1272,7 @@ func FormatBytes(b int64) string {
 	}
 }
 
-// FormatTimestampNow formats current time using the configured strftime format.
-func FormatTimestampNow(fmtStr string) string {
-	return time.Now().Format(settings.TimestampGoLayout(fmtStr))
+// FormatTimestampNow formats the current wall clock time as yyyy-MM-dd HH:mm:ss.
+func FormatTimestampNow() string {
+	return time.Now().Format(settings.DefaultTimestampLayout)
 }

@@ -2,12 +2,18 @@ package settings
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
+)
+
+var (
+	ErrStreamURLEmpty      = errors.New("stream URL is empty")
+	ErrStreamDuplicateName = errors.New("stream name already exists")
+	ErrStreamDuplicateURL  = errors.New("stream URL already exists")
 )
 
 type ThemeMode string
@@ -81,7 +87,6 @@ type Settings struct {
 	TimestampEnabled         bool              `json:"timestamp_enabled"`
 	TimestampMode            TimestampMode     `json:"timestamp_mode"`
 	TimestampPosition        TimestampPosition `json:"timestamp_position"`
-	TimestampFormat          string            `json:"timestamp_format"`
 	TimestampFontSize        int               `json:"timestamp_font_size"`
 	Encoder                  EncoderMode       `json:"encoder"`
 	PreviewMaxHeight         int               `json:"preview_max_height"`
@@ -92,22 +97,49 @@ type Settings struct {
 	SidebarOpen              bool              `json:"sidebar_open"`
 }
 
-var SupportedFormats = []string{
-	"%Y-%m-%d %H:%M:%S",
-	"%Y/%m/%d %H:%M:%S",
-	"%Y-%m-%dT%H:%M:%S",
+const (
+	DefaultTimestampFormat = "%Y-%m-%d %H:%M:%S"
+	DefaultTimestampLayout = "2006-01-02 15:04:05"
+)
+
+// NormalizeStreamURL canonicalizes whitespace and scheme/host casing for duplicate checks.
+func NormalizeStreamURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	return u.String()
 }
 
-// TimestampGoLayout maps a supported strftime format string to a Go time layout.
-func TimestampGoLayout(fmtStr string) string {
-	switch fmtStr {
-	case "%Y/%m/%d %H:%M:%S":
-		return "2006/01/02 15:04:05"
-	case "%Y-%m-%dT%H:%M:%S":
-		return "2006-01-02T15:04:05"
-	default:
-		return "2006-01-02 15:04:05"
+// ValidateStreamPreset checks required fields and rejects duplicate names or URLs.
+func ValidateStreamPreset(streams []StreamPreset, editID, name, rawURL string) error {
+	trimmedURL := strings.TrimSpace(rawURL)
+	if trimmedURL == "" {
+		return ErrStreamURLEmpty
 	}
+	effectiveName := strings.TrimSpace(name)
+	if effectiveName == "" {
+		effectiveName = SuggestStreamName(trimmedURL)
+	}
+	normURL := NormalizeStreamURL(trimmedURL)
+	for _, p := range streams {
+		if editID != "" && p.ID == editID {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(p.Name), effectiveName) {
+			return ErrStreamDuplicateName
+		}
+		if NormalizeStreamURL(p.URL) == normURL {
+			return ErrStreamDuplicateURL
+		}
+	}
+	return nil
 }
 
 // Default returns sane defaults tuned for ultra-low-memory 24/7 operation.
@@ -124,10 +156,9 @@ func Default(defaultOutputDir string) Settings {
 		TimestampEnabled:         true,
 		TimestampMode:            TimestampBurnIn,
 		TimestampPosition:        PosBottomLeft,
-		TimestampFormat:          SupportedFormats[0],
 		TimestampFontSize:        24,
 		Encoder:                  EncoderAuto,
-		PreviewMaxHeight:         720,
+		PreviewMaxHeight:         1080,
 		RecordAudio:              true,
 		CloseToTray:              true,
 		PausePreviewInBackground: true,
@@ -180,9 +211,6 @@ func (s *Settings) Normalize(defaultOutputDir string) {
 	default:
 		s.TimestampPosition = PosBottomLeft
 	}
-	if !slices.Contains(SupportedFormats, s.TimestampFormat) {
-		s.TimestampFormat = SupportedFormats[0]
-	}
 	switch s.TimestampFontSize {
 	case 18, 24, 32:
 	default:
@@ -194,9 +222,9 @@ func (s *Settings) Normalize(defaultOutputDir string) {
 		s.Encoder = EncoderAuto
 	}
 	switch s.PreviewMaxHeight {
-	case 0, 480, 720:
+	case 0, 480, 720, 1080:
 	default:
-		s.PreviewMaxHeight = 720
+		s.PreviewMaxHeight = 1080
 	}
 	if s.MaxRetentionFiles < 0 {
 		s.MaxRetentionFiles = 0

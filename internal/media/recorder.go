@@ -41,8 +41,8 @@ type RecordConfig struct {
 	TimestampEnabled  bool
 	TimestampMode     settings.TimestampMode
 	TimestampPosition settings.TimestampPosition
-	TimestampFormat   string
 	TimestampFontSize int
+	MaxHeight         int
 	Encoder           settings.EncoderMode
 	RecordAudio       bool
 	MaxRetentionFiles int
@@ -276,18 +276,25 @@ func buildRecordPlan(cfg RecordConfig, now time.Time) recordPlan {
 	}
 
 	burnIn := cfg.TimestampEnabled && cfg.TimestampMode == settings.TimestampBurnIn && cfg.Caps.Drawtext
-	if burnIn {
-		font := cfg.FontFile
-		if font == "" {
-			font = FindMonospaceFont()
+	needScale := cfg.MaxHeight > 0
+	if burnIn || needScale {
+		filters := make([]string, 0, 2)
+		if needScale {
+			filters = append(filters, fmt.Sprintf("scale=-2:'min(ih,%d)':flags=lanczos", cfg.MaxHeight))
 		}
-		vf := BuildDrawtextFilter(DrawtextOptions{
-			FontFile: font,
-			Format:   cfg.TimestampFormat,
-			FontSize: cfg.TimestampFontSize,
-			Position: cfg.TimestampPosition,
-		})
-		args = append(args, "-vf", vf, "-pix_fmt", "yuv420p")
+		if burnIn {
+			font := cfg.FontFile
+			if font == "" {
+				font = FindMonospaceFont()
+			}
+			filters = append(filters, BuildDrawtextFilter(DrawtextOptions{
+				FontFile: font,
+				Format:   settings.DefaultTimestampFormat,
+				FontSize: cfg.TimestampFontSize,
+				Position: cfg.TimestampPosition,
+			}))
+		}
+		args = append(args, "-vf", strings.Join(filters, ","), "-pix_fmt", "yuv420p")
 		if cfg.Caps.SupportsFPSMode {
 			args = append(args, "-fps_mode", "vfr")
 		} else {
@@ -295,7 +302,7 @@ func buildRecordPlan(cfg RecordConfig, now time.Time) recordPlan {
 		}
 
 		enc := cfg.Caps.BestEncoder(cfg.Encoder == settings.EncoderLibx264)
-		args = append(args, encoderArgs(enc)...)
+		args = append(args, encoderArgs(enc, cfg.MaxHeight)...)
 	} else {
 		args = append(args, "-c:v", "copy")
 		if cfg.Caps.SupportsFPSMode {
@@ -356,24 +363,38 @@ func buildRecordPlan(cfg RecordConfig, now time.Time) recordPlan {
 	}
 }
 
-func encoderArgs(enc string) []string {
+func recordRateCap(maxHeight int) (maxrate, bufsize string) {
+	switch maxHeight {
+	case 480:
+		return "1500k", "3000k"
+	case 720:
+		return "2800k", "5600k"
+	case 1080:
+		return "4500k", "9000k"
+	default:
+		return "6000k", "12000k"
+	}
+}
+
+func encoderArgs(enc string, maxHeight int) []string {
+	mr, bs := recordRateCap(maxHeight)
 	switch enc {
 	case "h264_nvenc":
 		return []string{
 			"-c:v", "h264_nvenc",
 			"-preset", "p4",
 			"-rc", "vbr",
-			"-cq", "28",
+			"-cq", "23",
 			"-b:v", "0",
-			"-maxrate", "1500k",
-			"-bufsize", "3000k",
+			"-maxrate", mr,
+			"-bufsize", bs,
 			"-g", "50",
 		}
 	case "h264_qsv":
 		return []string{
 			"-c:v", "h264_qsv",
 			"-preset", "medium",
-			"-global_quality", "27",
+			"-global_quality", "22",
 			"-look_ahead", "0",
 			"-g", "50",
 		}
@@ -382,14 +403,14 @@ func encoderArgs(enc string) []string {
 			"-c:v", "h264_amf",
 			"-quality", "balanced",
 			"-rc", "cqp",
-			"-qp_i", "26",
-			"-qp_p", "28",
+			"-qp_i", "21",
+			"-qp_p", "23",
 			"-g", "50",
 		}
 	case "h264_videotoolbox":
 		return []string{
 			"-c:v", "h264_videotoolbox",
-			"-q:v", "55",
+			"-q:v", "68",
 			"-realtime", "1",
 			"-g", "50",
 		}
@@ -397,9 +418,9 @@ func encoderArgs(enc string) []string {
 		return []string{
 			"-c:v", "libx264",
 			"-preset", "veryfast",
-			"-crf", "27",
-			"-maxrate", "1500k",
-			"-bufsize", "3000k",
+			"-crf", "22",
+			"-maxrate", mr,
+			"-bufsize", bs,
 			"-g", "50",
 			"-keyint_min", "25",
 			"-sc_threshold", "0",
@@ -839,7 +860,7 @@ func remuxMKVToFaststartMP4(ctx context.Context, ffmpegPath, srcMKV, dstMP4 stri
 func runSRTTimestampLoop(stop <-chan struct{}, cfg RecordConfig, singleTarget string, startedAt time.Time) {
 	safeName := SanitizeStreamName(cfg.StreamName)
 	streamDir := StreamRecordDir(cfg.OutputDir, cfg.StreamName)
-	goFmt := settings.TimestampGoLayout(cfg.TimestampFormat)
+	goFmt := settings.DefaultTimestampLayout
 
 	var (
 		curVideoPath string

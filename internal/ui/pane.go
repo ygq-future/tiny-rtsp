@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -14,6 +15,8 @@ import (
 	"tiny-rtsp/internal/ui/icons"
 	"tiny-rtsp/internal/ui/theme"
 )
+
+const maxPaneZoom float32 = 8.0
 
 // computeContainRect returns the centered letterbox rectangle (x, y, w, h) occupied by
 // a srcW×srcH video fitted with ui.Contain inside a boxW×boxH container.
@@ -53,9 +56,97 @@ func scaledTimestampFontSize(cfgSize int, videoDisplayH float32, srcH int) float
 	return base
 }
 
+func clampFloat32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func clampPanePan(zoom, cx, cy float32) (float32, float32) {
+	if zoom <= 1.0 {
+		return 0.5, 0.5
+	}
+	half := 0.5 / zoom
+	return clampFloat32(cx, half, 1-half), clampFloat32(cy, half, 1-half)
+}
+
+// zoomPaneAt adjusts preview magnification anchored under (cursorX, cursorY) within the video viewport.
+// Per MyGo ScrollEvent convention, dy < 0 zooms in and dy > 0 zooms out.
+func zoomPaneAt(
+	curZoom, curX, curY float32,
+	dy, cursorX, cursorY float32,
+	rx, ry, rw, rh float32,
+) (newZoom, newX, newY float32) {
+	if curZoom < 1 {
+		curZoom = 1
+	}
+	curX, curY = clampPanePan(curZoom, curX, curY)
+	if dy == 0 {
+		return curZoom, curX, curY
+	}
+	steps := clampFloat32(-dy/40.0, -3, 3)
+	factor := float32(math.Pow(1.25, float64(steps)))
+	nextZoom := curZoom * factor
+	if nextZoom <= 1.02 {
+		return 1.0, 0.5, 0.5
+	}
+	if nextZoom > maxPaneZoom {
+		nextZoom = maxPaneZoom
+	}
+	fx := float32(0.5)
+	fy := float32(0.5)
+	if rw > 0 && rh > 0 {
+		fx = clampFloat32((cursorX-rx)/rw, 0, 1)
+		fy = clampFloat32((cursorY-ry)/rh, 0, 1)
+	}
+	anchorX := curX + (fx-0.5)/curZoom
+	anchorY := curY + (fy-0.5)/curZoom
+	nx := anchorX - (fx-0.5)/nextZoom
+	ny := anchorY - (fy-0.5)/nextZoom
+	cx, cy := clampPanePan(nextZoom, nx, ny)
+	return nextZoom, cx, cy
+}
+
+func computeMinimapSize(srcW, srcH int) (mapW, mapH float32) {
+	mapW = 144
+	mapH = 81
+	if srcW > 0 && srcH > 0 {
+		mapH = mapW * float32(srcH) / float32(srcW)
+	}
+	mapH = clampFloat32(mapH, 64, 112)
+	return mapW, mapH
+}
+
+func computeMinimapViewportRect(mapW, mapH, zoom, cx, cy float32) (x, y, w, h float32) {
+	if zoom < 1 {
+		zoom = 1
+	}
+	cx, cy = clampPanePan(zoom, cx, cy)
+	w = mapW / zoom
+	h = mapH / zoom
+	x = clampFloat32(cx*mapW-w/2, 0, max(0, mapW-w))
+	y = clampFloat32(cy*mapH-h/2, 0, max(0, mapH-h))
+	return x, y, w, h
+}
+
 func renderStreamPane(st *AppState, pane *PaneState) {
 	isFocusedMulti := func() bool {
 		return len(st.Panes.Get()) > 1 && st.ActivePaneID.Get() == pane.ID
+	}
+
+	var videoDrag struct {
+		active bool
+		lastX  float32
+		lastY  float32
+	}
+	var mapDrag struct {
+		active  bool
+		offsetX float32
+		offsetY float32
 	}
 
 	paneBox := ui.Box().
@@ -82,21 +173,117 @@ func renderStreamPane(st *AppState, pane *PaneState) {
 		OnClick(func() { st.FocusPane(pane.ID) })
 
 	paneBox.Children(func() {
-		videoWrap := ui.Box().Style(
-			s.Width(s.Fill),
-			s.Height(s.Fill),
-			s.Position(s.Relative),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.Overflow(s.Clip),
-		)
+		var videoWrap ui.Element
+		videoWrap = ui.Box().
+			Style(
+				s.Width(s.Fill),
+				s.Height(s.Fill),
+				s.Position(s.Relative),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Overflow(s.Clip),
+				s.When(func() bool { return pane.HasFrame.Get() && pane.Zoom.Get() > 1.01 }, s.Cursor(s.CursorGrab)),
+			).
+			OnScroll(func(ev ui.ScrollEvent) bool {
+				if !pane.HasFrame.Peek() {
+					return false
+				}
+				st.FocusPane(pane.ID)
+				sz := videoWrap.Size().Peek()
+				sw, sh := pane.ResW.Peek(), pane.ResH.Peek()
+				rx, ry, rw, rh := computeContainRect(sz.Width, sz.Height, sw, sh)
+				if rw <= 0 || rh <= 0 {
+					return false
+				}
+				nz, nx, ny := zoomPaneAt(
+					pane.Zoom.Peek(), pane.PanX.Peek(), pane.PanY.Peek(),
+					ev.DY, ev.X, ev.Y, rx, ry, rw, rh,
+				)
+				pane.Zoom.Set(nz)
+				pane.PanX.Set(nx)
+				pane.PanY.Set(ny)
+				return true
+			}).
+			OnPointer(func(ev ui.PointerEvent) {
+				if !pane.HasFrame.Peek() {
+					return
+				}
+				z := pane.Zoom.Peek()
+				switch ev.Kind {
+				case ui.PointerPress:
+					if ev.Button != 0 {
+						return
+					}
+					if ev.Clicks >= 2 && z > 1.01 {
+						videoDrag.active = false
+						pane.ResetZoom()
+						return
+					}
+					if z > 1.01 {
+						videoDrag.active = true
+						videoDrag.lastX = ev.X
+						videoDrag.lastY = ev.Y
+					}
+				case ui.PointerMove:
+					if !videoDrag.active || z <= 1.01 {
+						return
+					}
+					sz := videoWrap.Size().Peek()
+					sw, sh := pane.ResW.Peek(), pane.ResH.Peek()
+					_, _, rw, rh := computeContainRect(sz.Width, sz.Height, sw, sh)
+					if rw > 0 && rh > 0 {
+						dx := ev.X - videoDrag.lastX
+						dy := ev.Y - videoDrag.lastY
+						videoDrag.lastX = ev.X
+						videoDrag.lastY = ev.Y
+						nx, ny := clampPanePan(z, pane.PanX.Peek()-dx/(rw*z), pane.PanY.Peek()-dy/(rh*z))
+						pane.PanX.Set(nx)
+						pane.PanY.Set(ny)
+					}
+				case ui.PointerRelease, ui.PointerCancel:
+					videoDrag.active = false
+				}
+			})
 
 		videoWrap.Children(func() {
 			ui.Show(pane.HasFrame, func() {
-				ui.Image(pane.Bitmap).Fit(ui.Contain).Style(
-					s.Width(s.Fill),
-					s.Height(s.Fill),
-				)
+				viewportStyle := s.Dynamic(func() s.Attr {
+					sz := videoWrap.Size().Get()
+					sw, sh := pane.ResW.Get(), pane.ResH.Get()
+					rx, ry, rw, rh := computeContainRect(sz.Width, sz.Height, sw, sh)
+					return s.Of(
+						s.Position(s.Absolute),
+						s.Left(rx),
+						s.Top(ry),
+						s.Width(rw),
+						s.Height(rh),
+						s.Overflow(s.Clip),
+					)
+				})
+				imgStyle := s.Dynamic(func() s.Attr {
+					sz := videoWrap.Size().Get()
+					sw, sh := pane.ResW.Get(), pane.ResH.Get()
+					_, _, rw, rh := computeContainRect(sz.Width, sz.Height, sw, sh)
+					z := pane.Zoom.Get()
+					if z < 1 {
+						z = 1
+					}
+					cx, cy := clampPanePan(z, pane.PanX.Get(), pane.PanY.Get())
+					return s.Of(
+						s.Position(s.Absolute),
+						s.Left(-(cx*z-0.5)*rw),
+						s.Top(-(cy*z-0.5)*rh),
+						s.Width(rw*z),
+						s.Height(rh*z),
+					)
+				})
+
+				ui.Box().
+					Label("video-frame-viewport").
+					Style(viewportStyle).
+					Children(func() {
+						ui.Image(pane.Bitmap).Fit(ui.FillBox).Style(imgStyle)
+					})
 			}, func() {
 				renderPanePlaceholder(st, pane)
 			})
@@ -172,6 +359,133 @@ func renderStreamPane(st *AppState, pane *PaneState) {
 							})
 					})
 			})
+		})
+
+		// Magnifier Minimap overlay (visible at bottom-right while zoomed in)
+		ui.Show(func() bool {
+			return pane.HasFrame.Get() && pane.Zoom.Get() > 1.01
+		}, func() {
+			ui.Column().
+				Label("zoom-minimap").
+				Style(
+					s.Position(s.Absolute),
+					s.Bottom(theme.Spacing.SM),
+					s.Right(theme.Spacing.SM),
+					s.Padding(6),
+					s.Gap(5),
+					s.Radius(theme.Radius.MD),
+					s.Background(theme.ColorPreviewOverlayBg),
+					s.BorderWidth(1),
+					s.BorderColor(theme.ColorPreviewOverlayBdr),
+					theme.OverlayPillTransition,
+					s.Enter(s.Opacity(0), s.Scale(0.94)),
+					s.Exit(s.Opacity(0), s.Scale(0.94)),
+				).
+				Children(func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(theme.Spacing.XS),
+					).Children(func() {
+						ui.Text(func() string {
+							return fmt.Sprintf("%.1f×", pane.Zoom.Get())
+						}).Style(
+							theme.MonoText,
+							s.FontSize(theme.Typography.SizeXS),
+							s.FontWeight(theme.Typography.WeightSemibold),
+							s.TextColor(s.Palette.Text),
+							s.NoWrap(true),
+						)
+						components.Button(func() string { return "1:1" }, components.ButtonOptions{
+							Variant: components.ButtonDefault,
+							Size:    components.ButtonSizeXS,
+							Tooltip: func() string { return st.T(i18n.KeyResetZoom) },
+							Style:   []s.Attr{theme.MonoText, s.Padding(1, 6), s.Height(20), s.FontSize(10)},
+						}).OnClick(pane.ResetZoom)
+					})
+
+					canvasSizeStyle := s.Dynamic(func() s.Attr {
+						mw, mh := computeMinimapSize(pane.ResW.Get(), pane.ResH.Get())
+						return s.Of(s.Width(mw), s.Height(mh))
+					})
+
+					viewportBoxStyle := s.Dynamic(func() s.Attr {
+						mw, mh := computeMinimapSize(pane.ResW.Get(), pane.ResH.Get())
+						bx, by, bw, bh := computeMinimapViewportRect(mw, mh, pane.Zoom.Get(), pane.PanX.Get(), pane.PanY.Get())
+						return s.Of(
+							s.Left(bx),
+							s.Top(by),
+							s.Width(bw),
+							s.Height(bh),
+						)
+					})
+
+					ui.Box().
+						Label("zoom-minimap-canvas").
+						Style(
+							s.Position(s.Relative),
+							s.Overflow(s.Clip),
+							s.Radius(theme.Radius.SM),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.Border),
+							s.Background(theme.ColorPreviewStageBg),
+							s.Cursor(s.CursorGrab),
+							canvasSizeStyle,
+						).
+						OnPointer(func(ev ui.PointerEvent) {
+							mw, mh := computeMinimapSize(pane.ResW.Peek(), pane.ResH.Peek())
+							z := pane.Zoom.Peek()
+							if mw <= 0 || mh <= 0 || z <= 1.01 {
+								return
+							}
+							switch ev.Kind {
+							case ui.PointerPress:
+								if ev.Button != 0 {
+									return
+								}
+								st.FocusPane(pane.ID)
+								mapDrag.active = true
+								bx, by, bw, bh := computeMinimapViewportRect(mw, mh, z, pane.PanX.Peek(), pane.PanY.Peek())
+								if ev.X >= bx && ev.X <= bx+bw && ev.Y >= by && ev.Y <= by+bh {
+									mapDrag.offsetX = ev.X - (bx + bw/2)
+									mapDrag.offsetY = ev.Y - (by + bh/2)
+								} else {
+									mapDrag.offsetX = 0
+									mapDrag.offsetY = 0
+									cx, cy := clampPanePan(z, ev.X/mw, ev.Y/mh)
+									pane.PanX.Set(cx)
+									pane.PanY.Set(cy)
+								}
+							case ui.PointerMove:
+								if !mapDrag.active {
+									return
+								}
+								cx, cy := clampPanePan(z, (ev.X-mapDrag.offsetX)/mw, (ev.Y-mapDrag.offsetY)/mh)
+								pane.PanX.Set(cx)
+								pane.PanY.Set(cy)
+							case ui.PointerRelease, ui.PointerCancel:
+								mapDrag.active = false
+							}
+						}).
+						Children(func() {
+							ui.Image(pane.Bitmap).Fit(ui.FillBox).Style(
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+							)
+							ui.Box().
+								Label("zoom-minimap-box").
+								IgnoreInput(true).
+								Style(
+									s.Position(s.Absolute),
+									s.BorderWidth(1.5),
+									s.BorderColor(theme.ColorZoomBoxBorder),
+									s.Background(theme.ColorZoomBoxFill),
+									s.Radius(2),
+									viewportBoxStyle,
+								)
+						})
+				})
 		})
 
 		// Top-left Live telemetry HUD pill
@@ -277,9 +591,10 @@ func renderStreamPane(st *AppState, pane *PaneState) {
 			components.AttachTooltip(recBtn, recTip, "")
 
 			components.IconButton(icons.Close, 12, func() string { return st.T(i18n.KeyClosePane) }, components.ButtonOptions{
-				Variant: components.ButtonDefault,
-				Size:    components.ButtonSizeXS,
-				Tooltip: func() string { return st.T(i18n.KeyClosePane) },
+				Variant:  components.ButtonDefault,
+				Size:     components.ButtonSizeXS,
+				Disabled: func() bool { return !pane.HasFrame.Get() },
+				Tooltip:  func() string { return st.T(i18n.KeyClosePane) },
 				Style: []s.Attr{
 					s.Size(24, 24),
 					s.Background(theme.ColorPreviewOverlayBg),

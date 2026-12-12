@@ -54,10 +54,7 @@ func renderTitleBar(st *AppState) {
 				Active:   st.SidebarOpen,
 				Tooltip:  func() string { return st.T(i18n.KeyToggleSidebar) },
 				Shortcut: "Ctrl+B",
-			}).OnClick(func() {
-				st.SidebarOpen.Update(func(v bool) bool { return !v })
-				st.PersistSettings()
-			})
+			}).OnClick(st.ToggleSidebar)
 
 			components.IconButton(func() *ui.SVG {
 				if st.SystemDark.Get() {

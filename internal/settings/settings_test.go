@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -15,13 +16,14 @@ func TestLoadSaveRoundtripAndNormalize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load missing: %v", err)
 	}
-	if got.Theme != ThemeDark || got.Language != LangZH || got.SegmentMinutes != 30 {
+	if got.Theme != ThemeDark || got.Language != LangZH || got.SegmentMinutes != 30 || got.PreviewMaxHeight != 1080 {
 		t.Fatalf("unexpected default settings: %+v", got)
 	}
 
 	got.Theme = ThemeMode("invalid")
 	got.SegmentMinutes = 999
 	got.TimestampFontSize = 11
+	got.PreviewMaxHeight = 2160
 	got.MaxRetentionFiles = -5
 	got.LastURL = "rtsp://admin:secret@192.168.1.50:554/stream1"
 	got.Streams = []StreamPreset{{ID: "s1", URL: got.LastURL}}
@@ -43,11 +45,49 @@ func TestLoadSaveRoundtripAndNormalize(t *testing.T) {
 	if loaded.TimestampFontSize != 24 {
 		t.Fatalf("expected normalized font size 24, got %d", loaded.TimestampFontSize)
 	}
+	if loaded.PreviewMaxHeight != 1080 {
+		t.Fatalf("expected normalized PreviewMaxHeight 1080, got %d", loaded.PreviewMaxHeight)
+	}
+	loaded.PreviewMaxHeight = 0
+	loaded.Normalize(outDir)
+	if loaded.PreviewMaxHeight != 0 {
+		t.Fatalf("expected Native 0 preserved, got %d", loaded.PreviewMaxHeight)
+	}
 	if loaded.MaxRetentionFiles != 0 {
 		t.Fatalf("expected clamped retention 0, got %d", loaded.MaxRetentionFiles)
 	}
 	if len(loaded.Streams) != 1 || loaded.Streams[0].Name == "" || loaded.Streams[0].Transport != TransportTCP {
 		t.Fatalf("expected normalized stream preset, got %+v", loaded.Streams)
+	}
+}
+
+func TestValidateStreamPreset(t *testing.T) {
+	streams := []StreamPreset{
+		{ID: "s1", Name: "Front Gate", URL: "rtsp://192.168.1.10:554/live"},
+		{ID: "s2", Name: "Loading Bay", URL: "rtsp://192.168.1.11:554/sub"},
+	}
+
+	if err := ValidateStreamPreset(streams, "", "Cam", "   "); !errors.Is(err, ErrStreamURLEmpty) {
+		t.Fatalf("expected ErrStreamURLEmpty, got %v", err)
+	}
+	if err := ValidateStreamPreset(streams, "", "front gate", "rtsp://192.168.1.99/new"); !errors.Is(err, ErrStreamDuplicateName) {
+		t.Fatalf("expected case-insensitive ErrStreamDuplicateName, got %v", err)
+	}
+	if err := ValidateStreamPreset(streams, "", "Unique", "RTSP://192.168.1.10:554/live"); !errors.Is(err, ErrStreamDuplicateURL) {
+		t.Fatalf("expected normalized ErrStreamDuplicateURL, got %v", err)
+	}
+	// Editing a preset allows preserving its own name/URL, while conflicting with another fails.
+	if err := ValidateStreamPreset(streams, "s1", "Front Gate", "rtsp://192.168.1.10:554/live"); err != nil {
+		t.Fatalf("expected self edit valid, got %v", err)
+	}
+	if err := ValidateStreamPreset(streams, "s1", "Loading Bay", "rtsp://192.168.1.10:554/live"); !errors.Is(err, ErrStreamDuplicateName) {
+		t.Fatalf("expected edit duplicate name conflict with s2, got %v", err)
+	}
+	if err := ValidateStreamPreset(streams, "s1", "Front Gate Renamed", "rtsp://192.168.1.11:554/sub"); !errors.Is(err, ErrStreamDuplicateURL) {
+		t.Fatalf("expected edit duplicate URL conflict with s2, got %v", err)
+	}
+	if err := ValidateStreamPreset(streams, "", "Yard", "rtsp://192.168.1.12:554/live"); err != nil {
+		t.Fatalf("expected unique preset valid, got %v", err)
 	}
 }
 

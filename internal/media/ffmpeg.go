@@ -226,7 +226,7 @@ func listEncoders(ctx context.Context, ffmpegPath string) []string {
 func probeEncoderWorks(ctx context.Context, ffmpegPath, enc string) bool {
 	c, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	encArgs := encoderArgs(enc)
+	encArgs := encoderArgs(enc, 1080)
 	args := make([]string, 0, 11+len(encArgs))
 	args = append(args,
 		"-hide_banner", "-loglevel", "error",

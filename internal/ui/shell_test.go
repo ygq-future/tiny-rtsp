@@ -262,6 +262,38 @@ func TestShellUIAnimationsStabilityDragMultiPaneAndModals(t *testing.T) {
 		t.Fatalf("expected sidebar restored to %v, got %v", sbRectBefore.W, sbRectReopened.W)
 	}
 
+	// 3b. Collapse Recent Recordings to bottom, then collapse Streams to top -> sidebar auto-hides!
+	if err := tt.Click(i18n.T(settings.LangZH, i18n.KeyToggleRecentSection)); err != nil {
+		t.Fatalf("click toggle recent section: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if st.RecentExpanded.Peek() || !st.StreamsExpanded.Peek() || !st.SidebarOpen.Peek() {
+		t.Fatalf("expected recent collapsed cleanly at bottom while streams open: recent=%v streams=%v sidebar=%v",
+			st.RecentExpanded.Peek(), st.StreamsExpanded.Peek(), st.SidebarOpen.Peek())
+	}
+	recentBody, _ := tt.Find("recent-section-body")
+	recentHdr, _ := tt.Find("recent-section")
+	if recentBody.H > 0.5 || recentHdr.Y < 400 {
+		t.Fatalf("expected recent section docked at bottom with 0 body height, hdr=%+v body=%+v", recentHdr, recentBody)
+	}
+
+	if err := tt.Click(i18n.T(settings.LangZH, i18n.KeyToggleStreamsSection)); err != nil {
+		t.Fatalf("click toggle streams section: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if st.StreamsExpanded.Peek() || st.RecentExpanded.Peek() || st.SidebarOpen.Peek() {
+		t.Fatalf("expected collapsing both sections to auto-hide sidebar: streams=%v recent=%v sidebar=%v",
+			st.StreamsExpanded.Peek(), st.RecentExpanded.Peek(), st.SidebarOpen.Peek())
+	}
+
+	// Reopening sidebar via ToggleSidebar restores both sections expanded.
+	_ = tt.Click(i18n.T(settings.LangZH, i18n.KeyToggleSidebar))
+	tt.Advance(350 * time.Millisecond)
+	if !st.SidebarOpen.Peek() || !st.StreamsExpanded.Peek() || !st.RecentExpanded.Peek() {
+		t.Fatalf("expected reopening sidebar to restore both sections: sidebar=%v streams=%v recent=%v",
+			st.SidebarOpen.Peek(), st.StreamsExpanded.Peek(), st.RecentExpanded.Peek())
+	}
+
 	// 4. Test duplicate preset click does NOT alter/drop existing pane, and drag-and-drop creates 2-pane grid!
 	if err := tt.Click("Front Gate"); err != nil {
 		t.Fatalf("click existing stream preset: %v", err)
@@ -305,6 +337,50 @@ func TestShellUIAnimationsStabilityDragMultiPaneAndModals(t *testing.T) {
 		t.Fatalf("expected recording dir renamed to Gate Renamed: %v", err)
 	}
 
+	// 5b. Test Add/Edit Stream duplicate Name and duplicate URL rejection.
+	if err := tt.Click(i18n.T(settings.LangZH, i18n.KeyAddStream)); err != nil {
+		t.Fatalf("click add stream: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	st.StreamModalName.Set("Gate Renamed")
+	st.StreamModalURL.Set("rtsp://192.168.1.99:554/unique")
+	if err := tt.Click(i18n.T(settings.LangZH, i18n.KeySave)); err != nil {
+		t.Fatalf("click save duplicate name: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if !st.StreamModalOpen.Peek() || !tt.HasText(i18n.T(settings.LangZH, i18n.KeyStreamDuplicateName)) {
+		t.Fatalf("expected duplicate stream name validation error, open=%v texts=%v", st.StreamModalOpen.Peek(), tt.Texts())
+	}
+
+	st.StreamModalName.Set("Fresh Camera")
+	st.StreamModalURL.Set(cfg.Streams[1].URL)
+	if err := tt.Click(i18n.T(settings.LangZH, i18n.KeySave)); err != nil {
+		t.Fatalf("click save duplicate URL: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if !st.StreamModalOpen.Peek() || !tt.HasText(i18n.T(settings.LangZH, i18n.KeyStreamDuplicateURL)) {
+		t.Fatalf("expected duplicate stream URL validation error, open=%v texts=%v", st.StreamModalOpen.Peek(), tt.Texts())
+	}
+	if err := tt.Click(i18n.T(settings.LangZH, i18n.KeyCancel)); err != nil {
+		t.Fatalf("cancel add stream modal: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+
+	// Edit stream modal also rejects conflicting with another existing preset's name.
+	editBayLabel := i18n.T(settings.LangZH, i18n.KeyEditStream) + " Loading Bay"
+	if err := tt.Click(editBayLabel); err != nil {
+		t.Fatalf("click edit Loading Bay: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	st.StreamModalName.Set("gate renamed")
+	_ = tt.Click(i18n.T(settings.LangZH, i18n.KeySave))
+	tt.Advance(100 * time.Millisecond)
+	if !st.StreamModalOpen.Peek() || !tt.HasText(i18n.T(settings.LangZH, i18n.KeyStreamDuplicateName)) {
+		t.Fatalf("expected edit duplicate name rejection, open=%v texts=%v", st.StreamModalOpen.Peek(), tt.Texts())
+	}
+	_ = tt.Click(i18n.T(settings.LangZH, i18n.KeyCancel))
+	tt.Advance(300 * time.Millisecond)
+
 	// 6. Test Delete Confirmation modal (Cancel keeps preset, Confirm deletes preset).
 	delLabel := i18n.T(settings.LangZH, i18n.KeyDeleteStream) + " Loading Bay"
 	if err := tt.Click(delLabel); err != nil {
@@ -332,7 +408,7 @@ func TestShellUIAnimationsStabilityDragMultiPaneAndModals(t *testing.T) {
 		t.Fatalf("expected 1 stream remaining after confirmed delete, got %d", len(st.Streams.Peek()))
 	}
 
-	// 7. Open Settings dialog and verify Data Directory + Portable badge display.
+	// 7. Open Settings dialog and verify Quality Limit (with 1080p/Native, no timestamp format) + Data Directory.
 	if err := tt.Click(i18n.T(settings.LangZH, i18n.KeyOpenSettings)); err != nil {
 		t.Fatalf("click settings: %v", err)
 	}
@@ -342,6 +418,9 @@ func TestShellUIAnimationsStabilityDragMultiPaneAndModals(t *testing.T) {
 	tt.Advance(400 * time.Millisecond)
 	if !tt.HasText(i18n.T(settings.LangZH, i18n.KeyDataDir)) || !tt.HasText(i18n.T(settings.LangZH, i18n.KeyModePortable)) {
 		t.Fatalf("expected data directory & portable badge in settings, got %v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T(settings.LangZH, i18n.KeyPreviewRes)) || !tt.HasText("1080p") || tt.HasText("时间格式") || tt.HasText("YYYY/MM/DD") {
+		t.Fatalf("unexpected Quality Limit / timestamp format state in settings: %v", tt.Texts())
 	}
 
 	// Switch theme inside Settings and close cleanly.
@@ -444,6 +523,107 @@ func TestMultiPaneGridFourPanesAndTransitions(t *testing.T) {
 	}
 	if _, okHint := tt.Find("drop-slot-hint"); !okHint {
 		t.Fatalf("expected drop-slot-hint restored when down to 3 panes")
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+}
+
+func TestPreviewMagnifierAndPaneCloseGuard(t *testing.T) {
+	// 1. Unit check zoom/clamp/minimap math.
+	nz, nx, ny := zoomPaneAt(1.0, 0.5, 0.5, -80, 400, 300, 0, 0, 800, 600)
+	if nz <= 1.2 || nx != 0.5 || ny != 0.5 {
+		t.Fatalf("expected center zoom-in > 1.2 keeping (0.5,0.5), got z=%v x=%v y=%v", nz, nx, ny)
+	}
+	zReset, _, _ := zoomPaneAt(nz, nx, ny, 200, 400, 300, 0, 0, 800, 600)
+	if zReset != 1.0 {
+		t.Fatalf("expected scroll down to reset zoom to 1.0, got %v", zReset)
+	}
+	bx, by, bw, bh := computeMinimapViewportRect(144, 81, 2.0, 0.25, 0.25)
+	if math.Abs(float64(bx)) > 0.1 || math.Abs(float64(by)) > 0.1 || math.Abs(float64(bw-72)) > 0.1 || math.Abs(float64(bh-40.5)) > 0.1 {
+		t.Fatalf("unexpected minimap rect: (%v,%v,%v,%v)", bx, by, bw, bh)
+	}
+
+	// 2. UI test: Close button disabled when !HasFrame; enabled once HasFrame=true; scroll + drag minimap zoom.
+	cfg := settings.Default(t.TempDir())
+	cfg.Language = settings.LangEN
+	cfg.SidebarOpen = false
+	cfg.Streams = []settings.StreamPreset{
+		{ID: "cam1", Name: "YardCam", URL: "rtsp://192.168.1.50:554/live", Transport: settings.TransportTCP},
+	}
+	st := NewAppState(cfg, "1.0.0", true, AppHooks{})
+	tt := ui.NewTester(ShellView(st), 1000, 640)
+	defer tt.Close()
+	tt.Advance(200 * time.Millisecond)
+
+	st.ConnectPreset(cfg.Streams[0])
+	tt.Advance(200 * time.Millisecond)
+	if len(st.Panes.Peek()) != 1 {
+		t.Fatalf("expected 1 pane connected")
+	}
+
+	// Without a decoded frame, Close button must be disabled and clicking it must NOT close the pane.
+	_ = tt.Click(i18n.T(settings.LangEN, i18n.KeyClosePane))
+	tt.Advance(100 * time.Millisecond)
+	if len(st.Panes.Peek()) != 1 {
+		t.Fatalf("expected Close button disabled when no frame is rendered")
+	}
+
+	// Deliver frame -> Close button enabled, magnifier scroll zooms in & minimap box appears.
+	st.Panes.Peek()[0].Bitmap.UpdateYUV(makeTestYUVImage(640, 360))
+	st.Panes.Peek()[0].ResW.Set(1280)
+	st.Panes.Peek()[0].ResH.Set(720)
+	st.Panes.Peek()[0].HasFrame.Set(true)
+	tt.Advance(300 * time.Millisecond)
+
+	vp, okVP := tt.Find("video-frame-viewport")
+	if !okVP || vp.W < 100 {
+		t.Fatalf("expected video-frame-viewport laid out, got %+v", vp)
+	}
+
+	// Scroll up (DY < 0) to zoom in.
+	tt.Scroll(vp.Center(), 0, -80)
+	tt.Advance(250 * time.Millisecond)
+	if st.Panes.Peek()[0].Zoom.Peek() <= 1.2 {
+		t.Fatalf("expected zoom > 1.2 after wheel scroll, got %v", st.Panes.Peek()[0].Zoom.Peek())
+	}
+	canvas, okCanvas := tt.Find("zoom-minimap-canvas")
+	boxBefore, okBox := tt.Find("zoom-minimap-box")
+	if !okCanvas || !okBox {
+		t.Fatalf("expected zoom-minimap-canvas and zoom-minimap-box visible when zoomed: canvas=%v box=%v", okCanvas, okBox)
+	}
+
+	// Drag minimap viewport box toward top-left -> PanX/PanY update and box shifts.
+	startPanX := st.Panes.Peek()[0].PanX.Peek()
+	dragElementTo(tt, canvas.Center(), ui.Point{X: canvas.X + 8, Y: canvas.Y + 8})
+	tt.Advance(150 * time.Millisecond)
+	if st.Panes.Peek()[0].PanX.Peek() >= startPanX {
+		t.Fatalf("expected PanX to shift left after dragging minimap box, before=%v after=%v", startPanX, st.Panes.Peek()[0].PanX.Peek())
+	}
+	boxAfter, _ := tt.Find("zoom-minimap-box")
+	if boxAfter.X >= boxBefore.X {
+		t.Fatalf("expected minimap highlight box to move left, before=%+v after=%+v", boxBefore, boxAfter)
+	}
+
+	// Click 1:1 reset button -> resets zoom to 1.0 and closes minimap.
+	if err := tt.Click("1:1"); err != nil {
+		t.Fatalf("click 1:1 reset zoom: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if st.Panes.Peek()[0].Zoom.Peek() != 1.0 {
+		t.Fatalf("expected zoom reset to 1.0, got %v", st.Panes.Peek()[0].Zoom.Peek())
+	}
+	if _, okMinimap := tt.Find("zoom-minimap-canvas"); okMinimap {
+		t.Fatalf("expected zoom-minimap hidden after 1:1 reset")
+	}
+
+	// With frame active, Close button now closes the pane.
+	if err := tt.Click(i18n.T(settings.LangEN, i18n.KeyClosePane)); err != nil {
+		t.Fatalf("click enabled Close button: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if len(st.Panes.Peek()) != 0 {
+		t.Fatalf("expected pane closed when HasFrame is true and Close clicked")
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("untracked signal reads: %v", u)

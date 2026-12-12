@@ -263,6 +263,8 @@ var (
 	ColorRecPressed        = s.LightDark(s.Hex("#991b1b"), s.Hex("#b91c1c"))
 	ColorRecText           = s.Hex("#ffffff")
 	ColorScrollbar         = s.LightDark(s.RGBA(9, 9, 11, 0.22), s.RGBA(250, 250, 250, 0.24))
+	ColorZoomBoxBorder     = s.RGBA(250, 250, 250, 0.92)
+	ColorZoomBoxFill       = s.RGBA(250, 250, 250, 0.14)
 )
 
 // Reusable MyGo 1.0 transition attributes mirroring tiny-cut's fluid 120–200ms motion.
@@ -286,6 +288,14 @@ var (
 		Animation: ui.Animation{Duration: Motion.Sidebar, Ease: ui.EaseOut},
 		Width:     true,
 		Opacity:   true,
+		Colors:    true,
+	})
+
+	SectionCollapseTransition = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: Motion.Sidebar, Ease: ui.EaseOut},
+		Height:    true,
+		Opacity:   true,
+		Pose:      true,
 		Colors:    true,
 	})
 

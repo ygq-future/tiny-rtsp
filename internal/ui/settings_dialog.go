@@ -54,6 +54,7 @@ func renderSettingsDialog(st *AppState) {
 				components.RadioGroup(st.PreviewMaxHeight, []components.RadioOption[int]{
 					{Value: 480, Label: func() string { return "480p" }},
 					{Value: 720, Label: func() string { return "720p" }},
+					{Value: 1080, Label: func() string { return "1080p" }},
 					{Value: 0, Label: func() string { return st.T(i18n.KeyPreviewNative) }},
 				}, func() string { return st.T(i18n.KeyPreviewRes) }, func(int) {
 					st.PersistSettings()
@@ -83,17 +84,6 @@ func renderSettingsDialog(st *AppState) {
 					{Value: settings.PosBottomLeft, Label: func() string { return st.T(i18n.KeyPosBottomLeft) }},
 					{Value: settings.PosBottomRight, Label: func() string { return st.T(i18n.KeyPosBottomRight) }},
 				}, func() string { return st.T(i18n.KeyTimestampPos) }, func(settings.TimestampPosition) {
-					st.PersistSettings()
-				})
-			})
-
-			renderSettingRow(func() string { return st.T(i18n.KeyTimestampFmt) }, func() {
-				components.RadioGroup(st.TimestampFormat, []components.RadioOption[string]{
-					{Value: settings.SupportedFormats[0], Label: func() string { return "YYYY-MM-DD" }},
-					{Value: settings.SupportedFormats[1], Label: func() string { return "YYYY/MM/DD" }},
-					{Value: settings.SupportedFormats[2], Label: func() string { return "ISO" }},
-				}, func() string { return st.T(i18n.KeyTimestampFmt) }, func(string) {
-					st.ClockText.Set(FormatTimestampNow(st.TimestampFormat.Peek()))
 					st.PersistSettings()
 				})
 			})
