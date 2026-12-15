@@ -33,7 +33,7 @@ const (
 	RepoURL     = "https://github.com/" + RepoOwner + "/" + RepoName
 )
 
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 // Run initializes identity, single-instance lock, configuration, logging,
 // media engine, system tray daemon lifecycle, and the MyGo 1.0 native window loop.

@@ -292,7 +292,7 @@ func NewAppState(cfg settings.Settings, version string, ffmpegReady bool, hooks 
 		hooks.Window.IsMaximized = ui.NewSignal(false)
 	}
 	if strings.TrimSpace(version) == "" {
-		version = "1.0.0"
+		version = "1.1.0"
 	}
 	dataDir := strings.TrimSpace(hooks.DataDir)
 	if dataDir == "" {

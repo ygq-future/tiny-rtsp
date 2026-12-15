@@ -39,6 +39,7 @@ tiny-rtsp/
 | App Lifecycle | `internal/app/app.go` | Identity, single-instance lock, settings/log/UI bootstrap, tray lifecycle |
 | App Paths | `internal/app/paths.go` | Standard vs. portable (`BuildMode` / marker) data, log, and recording paths |
 | Explorer Reuse | `internal/app/explorer_*.go` | Reuse open Windows Explorer window/tab (`IShellWindows`) and file highlight |
+| Update Handoff | `internal/app/handoff_*.go` | `--wait-pid` / `--cleanup-old` self-update handoff and `.old` cleanup |
 | Tray | `internal/app/tray_icon.go` | Monochrome tray icon rendering |
 | Logging | `internal/applog/rotating.go` | Size-bounded rotating log writer/logger |
 | Localization | `internal/i18n/i18n.go` | `Key` type, locale lookup, `T` / `Tf` |
@@ -64,6 +65,8 @@ tiny-rtsp/
 | UI Sidebar | `internal/ui/sidebar.go` | Animated collapsible sidebar, draggable presets, edit/delete-confirm modals |
 | UI Titlebar | `internal/ui/titlebar.go` | Custom chrome, multi-REC pill, and window controls |
 | UI Settings | `internal/ui/settings_dialog.go` | Settings modal including data directory & mode badge |
+| UI Replay | `internal/ui/replay.go` | Continuous day replay stage: stream/date selectors, scrubber, transport |
+| UI Updater | `internal/ui/update.go` | Update check/download/apply controller, top banner, About & Updates panel |
 | UI Tokens | `internal/ui/theme/theme.go` | Monochrome light/dark palette, typography, motion |
 | UI Components | `internal/ui/components/*.go` | Buttons, switches, radio pills, modals, tooltips |
 | Root Runner | `scripts/ctl/main.go` | build / test / quality / dual-package pack / commit validation |

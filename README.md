@@ -66,6 +66,8 @@ running, so a 24×7 session does the work of a recorder, not of a player.
 | **Startup crash recovery** | Video streams continuously into a staging file, so every flushed second survives a crash, power loss or forced kill. The next launch remuxes leftovers into playable faststart MP4 (or keeps MKV when FFmpeg cannot remux) and reports the salvaged count. |
 | **24×7 resiliency** | A 15-second liveness watchdog reconnects with bounded exponential backoff (`1s → 2s → 5s → 10s → 15s`) and flushes gracefully on stop or quit. |
 | **Tuned footprint** | `debug.SetGCPercent(50)`, a 64 MiB soft heap cap, and a bounded 2 MiB rotating log keep steady-state RSS low. |
+| **Continuous day replay** | Finished recordings are indexed per stream and date, probed with `ffprobe` (cached), and played as one continuous day timeline with a draggable scrubber that renders live frames while you drag, plus 1× / 2× / 4× speed and segment stepping. |
+| **Self-updating** | Optional startup check against GitHub Releases, SHA-256 and `--version` verification of the download, then an atomic executable swap with `.old` backup, `--wait-pid` handoff and relaunch. Updates are refused while a recording is active. |
 | **Monochrome UI & tray daemon** | Zinc dark / light / system themes, 150 ms motion, bilingual `简体中文` / `English`, saved RTSP presets with credential masking, recent recordings, native `windowsgui` binary with a custom titlebar, embedded `.ico` app icon and single-instance protection. |
 
 ## Architecture
@@ -99,19 +101,19 @@ macOS builds ship from the same commit.
 
 | Artifact | Platform | Notes |
 | --- | --- | --- |
-| [`TinyRTSP-v1.0.0-windows-amd64.exe`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-windows-amd64.exe) | Windows x64 | Standalone binary; data lives in `%APPDATA%\tiny-rtsp`. |
-| [`TinyRTSP-v1.0.0-windows-amd64-portable.zip`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-windows-amd64-portable.zip) | Windows x64 | The same binary plus the `portable` marker, so data stays beside the executable. |
-| [`TinyRTSP-v1.0.0-linux-amd64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-linux-amd64.tar.gz) | Linux x64 | Contains `TinyRTSP` (mode 0755). |
-| [`TinyRTSP-v1.0.0-linux-arm64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-linux-arm64.tar.gz) | Linux arm64 | Contains `TinyRTSP` (mode 0755). |
-| [`TinyRTSP-v1.0.0-darwin-arm64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-darwin-arm64.tar.gz) | macOS Apple silicon | Contains `TinyRTSP` (mode 0755). |
-| [`TinyRTSP-v1.0.0-darwin-amd64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.0.0-darwin-amd64.tar.gz) | macOS Intel | Contains `TinyRTSP` (mode 0755). |
+| [`TinyRTSP-v1.1.0-windows-amd64.exe`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.1.0-windows-amd64.exe) | Windows x64 | Standalone binary; data lives in `%APPDATA%\tiny-rtsp`. |
+| [`TinyRTSP-v1.1.0-windows-amd64-portable.zip`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.1.0-windows-amd64-portable.zip) | Windows x64 | The same binary plus the `portable` marker, so data stays beside the executable. |
+| [`TinyRTSP-v1.1.0-linux-amd64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.1.0-linux-amd64.tar.gz) | Linux x64 | Contains `TinyRTSP` (mode 0755). |
+| [`TinyRTSP-v1.1.0-linux-arm64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.1.0-linux-arm64.tar.gz) | Linux arm64 | Contains `TinyRTSP` (mode 0755). |
+| [`TinyRTSP-v1.1.0-darwin-arm64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.1.0-darwin-arm64.tar.gz) | macOS Apple silicon | Contains `TinyRTSP` (mode 0755). |
+| [`TinyRTSP-v1.1.0-darwin-amd64.tar.gz`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/TinyRTSP-v1.1.0-darwin-amd64.tar.gz) | macOS Intel | Contains `TinyRTSP` (mode 0755). |
 | [`SHA256SUMS.txt`](https://github.com/ygq-future/tiny-rtsp/releases/latest/download/SHA256SUMS.txt) | — | Checksums for every artifact. |
 
 Verify a download before running it:
 
 ```powershell
 # Windows
-Get-FileHash -Algorithm SHA256 .\TinyRTSP-v1.0.0-windows-amd64.exe
+Get-FileHash -Algorithm SHA256 .\TinyRTSP-v1.1.0-windows-amd64.exe
 ```
 
 ```bash
@@ -123,7 +125,7 @@ shasum -a 256 -c SHA256SUMS.txt                 # macOS
 Extract a POSIX build and run it:
 
 ```bash
-tar -xzf TinyRTSP-v1.0.0-linux-amd64.tar.gz
+tar -xzf TinyRTSP-v1.1.0-linux-amd64.tar.gz
 ./TinyRTSP
 ```
 
@@ -144,12 +146,17 @@ of precedence:
    Streams can also be dragged onto the stage to auto-arrange a 1 / 2 / 4 grid.
 3. Press `R` (or the `REC` control) to start a timestamped recording. Recording settings —
    mode, container, segment length and retention cap — live in the settings dialog.
-4. Closing the window keeps the process alive in the system tray so recordings continue;
+4. Click the replay icon in the titlebar to browse finished recordings by stream and date, then
+   scrub or step through a whole day; **Back to Live** returns to the grid.
+5. Closing the window keeps the process alive in the system tray so recordings continue;
    quit from the tray menu to stop everything.
+
+Settings → **About & Updates** checks GitHub Releases for a newer version and can download,
+verify and install it in place (refused while a recording is running).
 
 | Shortcut | Action |
 | --- | --- |
-| `Space` | Pause / resume live preview (recording unaffected) |
+| `Space` | Pause / resume live preview, or play / pause day replay when replay is open |
 | `R` | Start / stop recording (`REC`) |
 | `M` | Mute / unmute the audio monitor |
 | `S` | Save a full-resolution PNG snapshot |
@@ -217,8 +224,9 @@ tiny-rtsp/
 │   ├── app/           # identity, single-instance lock, paths, tray, explorer integration
 │   ├── applog/        # bounded rotating log writer
 │   ├── i18n/          # zh-CN / en-US catalogs
-│   ├── media/         # FFmpeg discovery, ingest, TS hub, preview, audio, recorder, recovery
+│   ├── media/         # FFmpeg discovery, ingest, TS hub, preview, audio, recorder, day replay
 │   ├── settings/      # settings.json, presets, credential masking
+│   ├── updater/       # GitHub Releases check, SHA-256 verify, atomic self-replace
 │   └── ui/            # shell, stage, panes, sidebar, dialogs, components, theme, assets
 ├── scripts/ctl/       # pure-Go build / test / quality / packaging runner
 ├── docs/              # architecture, quality, ADR and task notes
