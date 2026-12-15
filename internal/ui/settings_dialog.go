@@ -188,17 +188,10 @@ func renderSettingsDialog(st *AppState) {
 					s.TextColor(s.Palette.TextMuted),
 				)
 			})
-
-			renderSettingRow(func() string { return st.T(i18n.KeySettingsVersion) }, func() {
-				ui.Text(func() string {
-					return fmt.Sprintf("%s v%s", st.T(i18n.KeyAppTitle), st.AppVersion)
-				}).Style(
-					theme.MonoText,
-					s.FontSize(theme.Typography.SizeSM),
-					s.TextColor(s.Palette.TextMuted),
-				)
-			})
 		})
+
+		// Group 5: About & Updates
+		renderAboutUpdateSection(st)
 	})
 }
 

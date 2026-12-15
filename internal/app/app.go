@@ -1,6 +1,9 @@
+// Package app orchestrates the TinyRTSP desktop lifecycle, tray integration,
+// single-instance lock, and self-update handoff.
 package app
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -18,12 +21,16 @@ import (
 	appUI "tiny-rtsp/internal/ui"
 	"tiny-rtsp/internal/ui/assets"
 	"tiny-rtsp/internal/ui/theme"
+	"tiny-rtsp/internal/updater"
 )
 
 // Application identity metadata. Version may be overridden via -ldflags.
 const (
 	Name        = "tiny-rtsp"
 	DisplayName = "TinyRTSP"
+	RepoOwner   = "ygq-future"
+	RepoName    = "tiny-rtsp"
+	RepoURL     = "https://github.com/" + RepoOwner + "/" + RepoName
 )
 
 var Version = "1.0.0"
@@ -161,8 +168,52 @@ func Run() {
 		},
 	)
 
+	currentExe, _ := os.Executable()
+	updaterState := appUI.NewUpdateState(appUI.UpdateConfig{
+		CurrentVersion: Version,
+		Logger:         logger,
+		CheckFunc: func(ctx context.Context) (updater.CheckResult, error) {
+			return updater.CheckLatest(ctx, updater.CheckOptions{
+				Owner:          RepoOwner,
+				Repo:           RepoName,
+				CurrentVersion: Version,
+			})
+		},
+		StageFunc: func(ctx context.Context, rel updater.ReleaseInfo, onProgress func(updater.DownloadProgress)) (string, error) {
+			return updater.StageUpdate(ctx, updater.StageOptions{
+				Release:       rel,
+				TargetExePath: currentExe,
+				OnProgress:    onProgress,
+			})
+		},
+		ApplyFunc: func(stagedPath string) error {
+			return updater.ApplyAndRelaunch(currentExe, stagedPath, updater.ApplyOptions{
+				CurrentPID: os.Getpid(),
+			})
+		},
+		CanApply: func() bool {
+			return controller == nil || !controller.IsRecording()
+		},
+		OnBeforeRestart: func() {
+			if state != nil {
+				_ = settings.Save(paths.SettingsFile, state.SnapshotSettings(), paths.Recordings)
+			}
+			if controller != nil {
+				controller.Shutdown(5 * time.Second)
+			}
+		},
+		OnRestartExit: func() {
+			quitting.Store(true)
+			mygo.RunOnMain(func() {
+				mygo.App.Quit()
+			})
+		},
+	})
+
 	state = appUI.NewAppState(cfg, Version, bins.Ready(), appUI.AppHooks{
 		Controller: controller,
+		Updater:    updaterState,
+		RepoURL:    RepoURL,
 		DataDir:    paths.DataDir,
 		Portable:   paths.Portable,
 		SaveSettings: func(s settings.Settings) {
@@ -172,6 +223,11 @@ func Run() {
 		},
 		OpenFolder: func(path string) {
 			go openPathInExplorer(path)
+		},
+		OpenExternalURL: func(rawURL string) {
+			go func() {
+				_ = mygo.Shell.OpenExternal(rawURL)
+			}()
 		},
 		BrowseDir: func(current string) string {
 			picked, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -348,6 +404,10 @@ func Run() {
 			IconIsTemplate: runtime.GOOS == "darwin",
 			ToolTip:        DisplayName,
 		})
+		if cfg.AutoCheckUpdates {
+			updaterState.CheckAsync(false)
+		}
+
 		if trayErr != nil {
 			logger.Warnf("tray unavailable: %v", trayErr)
 		} else {
@@ -380,6 +440,7 @@ func Run() {
 
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
 		quitting.Store(true)
+		updaterState.Close()
 		if controller != nil {
 			controller.Shutdown(5 * time.Second)
 		}

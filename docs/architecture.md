@@ -49,6 +49,8 @@ tiny-rtsp/
 | Preview | `internal/media/preview.go` | Y4M decode into `FrameMailbox` (I420 triple buffer) |
 | Audio | `internal/media/audio.go` | Live audio monitor pipeline |
 | Recorder | `internal/media/recorder.go` | `<stream>/<date>` folders, burn-in/SRT, faststart MP4 remux, live `-progress`, retention |
+| Day Replay | `internal/media/playback.go` | Continuous date-grouped recording index, `ffprobe` duration cache, and coalescing live-scrub `DayPlayer` |
+| Self-Updater | `internal/updater/` | GitHub Releases SemVer checker, OS proxy fallback, SHA-256 & `--version` verifier, atomic `.exe` swap + relaunch |
 | Live File Size | `internal/media/filesize_*.go` | Windows `GetFileSizeEx` / POSIX `os.Stat` live byte probe |
 | FFmpeg Discovery | `internal/media/ffmpeg.go` | `ffmpeg`/`ffprobe` discovery and encoder/`-fps_mode` probing |
 | Y4M | `internal/media/y4m.go` | Frame parsing and rate limiting |

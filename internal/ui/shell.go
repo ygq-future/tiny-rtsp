@@ -45,6 +45,7 @@ func ShellView(st *AppState) func() {
 		ui.Watch(st.RecordAudio.Get, func(_, _ bool) { st.PersistSettings() })
 		ui.Watch(st.CloseToTray.Get, func(_, _ bool) { st.PersistSettings() })
 		ui.Watch(st.PausePreviewBg.Get, func(_, _ bool) { st.PersistSettings() })
+		ui.Watch(st.AutoCheckUpdates.Get, func(_, _ bool) { st.PersistSettings() })
 
 		// Clear stream modal inline validation error when inputs change.
 		ui.Watch(st.StreamModalName.Get, func(_, _ string) {
@@ -95,6 +96,7 @@ func ShellView(st *AppState) func() {
 			s.Overflow(s.Clip),
 		).Children(func() {
 			renderTitleBar(st)
+			renderUpdateBanner(st)
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Grow(1),

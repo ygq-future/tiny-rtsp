@@ -99,6 +99,7 @@ type Settings struct {
 	PausePreviewInBackground bool              `json:"pause_preview_in_background"`
 	MaxRetentionFiles        int               `json:"max_retention_files"`
 	SidebarOpen              bool              `json:"sidebar_open"`
+	AutoCheckUpdates         bool              `json:"auto_check_updates"`
 }
 
 const (
@@ -168,6 +169,7 @@ func Default(defaultOutputDir string) Settings {
 		PausePreviewInBackground: true,
 		MaxRetentionFiles:        0,
 		SidebarOpen:              true,
+		AutoCheckUpdates:         true,
 	}
 }
 

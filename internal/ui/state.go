@@ -31,14 +31,17 @@ type WindowControls struct {
 
 // AppHooks supplies OS and media controller operations to the UI layer.
 type AppHooks struct {
-	Controller   *media.StreamController
-	SaveSettings func(settings.Settings)
-	OpenFolder   func(path string)
-	BrowseDir    func(current string) string
-	Window       WindowControls
-	OnTraySync   func()
-	DataDir      string
-	Portable     bool
+	Controller      *media.StreamController
+	SaveSettings    func(settings.Settings)
+	OpenFolder      func(path string)
+	OpenExternalURL func(url string)
+	BrowseDir       func(current string) string
+	Window          WindowControls
+	OnTraySync      func()
+	Updater         *UpdateState
+	RepoURL         string
+	DataDir         string
+	Portable        bool
 }
 
 // PaneState holds reactive UI signals and a dedicated GPU-backed YUV bitmap for one stream tile.
@@ -229,6 +232,12 @@ type AppState struct {
 	CloseToTray       *ui.Signal[bool]
 	PausePreviewBg    *ui.Signal[bool]
 	MaxRetentionFiles *ui.Signal[int]
+	AutoCheckUpdates  *ui.Signal[bool]
+
+	// Self-Update
+	RepoURL    string
+	Updater    *UpdateState
+	UpdateSnap *ui.Signal[UpdateSnapshot]
 
 	// Active/Aggregate Live Telemetry
 	ConnState      *ui.Signal[media.ConnState]
@@ -332,6 +341,12 @@ func NewAppState(cfg settings.Settings, version string, ffmpegReady bool, hooks 
 		CloseToTray:          ui.NewSignal(cfg.CloseToTray),
 		PausePreviewBg:       ui.NewSignal(cfg.PausePreviewInBackground),
 		MaxRetentionFiles:    ui.NewSignal(cfg.MaxRetentionFiles),
+		AutoCheckUpdates:     ui.NewSignal(cfg.AutoCheckUpdates),
+		RepoURL:              strings.TrimSpace(hooks.RepoURL),
+		Updater:              hooks.Updater,
+		UpdateSnap: ui.NewSignalFunc(hooks.Updater.Snapshot(), func(_, _ UpdateSnapshot) bool {
+			return false
+		}),
 		ConnState:            ui.NewSignal(media.StateIdle),
 		Connected:            ui.NewSignal(false),
 		Recording:            ui.NewSignal(false),
@@ -371,6 +386,14 @@ func NewAppState(cfg settings.Settings, version string, ffmpegReady bool, hooks 
 		ReplayLoading:        ui.NewSignal(false),
 		ReplayEndOfDay:       ui.NewSignal(false),
 		replayCache:          media.NewDurationCache(),
+	}
+	if st.Updater != nil {
+		st.Updater.SetOnChange(func(snap UpdateSnapshot) {
+			st.UpdateSnap.Set(snap)
+			st.Post(func() {
+				st.UpdateSnap.Set(snap)
+			})
+		})
 	}
 	st.initReplayPlayer()
 	return st
@@ -667,6 +690,14 @@ func (s *AppState) SnapshotSettings() settings.Settings {
 		PausePreviewInBackground: s.PausePreviewBg.Peek(),
 		MaxRetentionFiles:        s.MaxRetentionFiles.Peek(),
 		SidebarOpen:              s.SidebarOpen.Peek(),
+		AutoCheckUpdates:         s.AutoCheckUpdates.Peek(),
+	}
+}
+
+// OpenExternalURL opens a web URL via the host OS hook when configured.
+func (s *AppState) OpenExternalURL(rawURL string) {
+	if strings.TrimSpace(rawURL) != "" && s.hooks.OpenExternalURL != nil {
+		s.hooks.OpenExternalURL(rawURL)
 	}
 }
 
