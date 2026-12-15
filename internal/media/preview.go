@@ -38,7 +38,7 @@ func NewPreviewRunner(hub *TSHub, mailbox *FrameMailbox, logger *applog.Logger) 
 	}
 }
 
-func buildPreviewArgs(maxHeight, threads int) []string {
+func buildPreviewArgs(maxHeight, threads int, supportsFPSMode bool) []string {
 	if threads <= 0 {
 		threads = 2
 	}
@@ -58,8 +58,14 @@ func buildPreviewArgs(maxHeight, threads int) []string {
 	if maxHeight > 0 {
 		args = append(args, "-vf", fmt.Sprintf("scale=-2:'min(ih,%d)'", maxHeight))
 	}
+	args = append(args, "-pix_fmt", "yuv420p")
+	// Prevent yuv4mpegpipe from duplicating frames across PTS jumps after reconnect/background.
+	if supportsFPSMode {
+		args = append(args, "-fps_mode", "vfr")
+	} else {
+		args = append(args, "-vsync", "vfr")
+	}
 	args = append(args,
-		"-pix_fmt", "yuv420p",
 		"-f", "yuv4mpegpipe",
 		"pipe:1",
 	)
@@ -104,14 +110,38 @@ func (p *PreviewRunner) Stop() {
 	}
 	p.width.Store(0)
 	p.height.Store(0)
+	p.resetFPS()
+	if p.mailbox != nil {
+		p.mailbox.Release()
+	}
+}
+
+func (p *PreviewRunner) resetFPS() {
 	p.fpsMu.Lock()
 	p.fpsFrames = 0
 	p.fpsStarted = time.Time{}
 	p.fpsValue = 0
 	p.fpsMu.Unlock()
-	if p.mailbox != nil {
-		p.mailbox.Release()
+}
+
+func (p *PreviewRunner) recordFrameFPS(now time.Time) {
+	p.fpsMu.Lock()
+	if p.fpsStarted.IsZero() || now.Before(p.fpsStarted) || now.Sub(p.fpsStarted) > 5*time.Second {
+		if !p.fpsStarted.IsZero() && now.Before(p.fpsStarted) {
+			p.fpsValue = 0
+		}
+		p.fpsStarted = now
+		p.fpsFrames = 1
+	} else {
+		p.fpsFrames++
+		dt := now.Sub(p.fpsStarted).Seconds()
+		if dt >= 1.0 {
+			p.fpsValue = float64(p.fpsFrames) / dt
+			p.fpsFrames = 0
+			p.fpsStarted = now
+		}
 	}
+	p.fpsMu.Unlock()
 }
 
 func (p *PreviewRunner) Active() bool {
@@ -135,13 +165,14 @@ func (p *PreviewRunner) Metrics() (width, height int, fps float64) {
 func (p *PreviewRunner) runLoop(ctx context.Context, done chan struct{}, ffmpegPath string, maxHeight, threads int) {
 	defer close(done)
 	stderrRing := newRingStderr(4 * 1024)
+	supportsFPSMode := probeFPSMode(ctx, ffmpegPath)
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		stderrRing.Reset()
-		_ = p.runOnce(ctx, ffmpegPath, maxHeight, threads, stderrRing)
+		_ = p.runOnce(ctx, ffmpegPath, maxHeight, threads, supportsFPSMode, stderrRing)
 		if ctx.Err() != nil {
 			return
 		}
@@ -155,14 +186,16 @@ func (p *PreviewRunner) runLoop(ctx context.Context, done chan struct{}, ffmpegP
 	}
 }
 
-func (p *PreviewRunner) runOnce(ctx context.Context, ffmpegPath string, maxHeight, threads int, stderrRing *ringStderr) error {
+func (p *PreviewRunner) runOnce(ctx context.Context, ffmpegPath string, maxHeight, threads int, supportsFPSMode bool, stderrRing *ringStderr) error {
+	p.resetFPS()
+
 	sub, unsub := p.hub.Subscribe("preview")
 	defer unsub()
 
 	procCtx, procCancel := context.WithCancel(ctx)
 	defer procCancel()
 
-	cmd := exec.CommandContext(procCtx, ffmpegPath, buildPreviewArgs(maxHeight, threads)...)
+	cmd := exec.CommandContext(procCtx, ffmpegPath, buildPreviewArgs(maxHeight, threads, supportsFPSMode)...)
 	configureBackgroundCmd(cmd)
 	cmd.Stderr = stderrRing
 
@@ -194,21 +227,7 @@ func (p *PreviewRunner) runOnce(ctx context.Context, ffmpegPath string, maxHeigh
 	readErr := p.mailbox.ReadY4MStream(stdout, func(w, h int) {
 		p.width.Store(int32(w))
 		p.height.Store(int32(h))
-		now := time.Now()
-		p.fpsMu.Lock()
-		if p.fpsStarted.IsZero() {
-			p.fpsStarted = now
-			p.fpsFrames = 1
-		} else {
-			p.fpsFrames++
-			dt := now.Sub(p.fpsStarted).Seconds()
-			if dt >= 1.0 {
-				p.fpsValue = float64(p.fpsFrames) / dt
-				p.fpsFrames = 0
-				p.fpsStarted = now
-			}
-		}
-		p.fpsMu.Unlock()
+		p.recordFrameFPS(time.Now())
 	})
 
 	unsub()
