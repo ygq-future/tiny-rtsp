@@ -1,10 +1,13 @@
 package media
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,4 +243,112 @@ func TestSRTTimestampLoopAndRecursivePrune(t *testing.T) {
 	if _, err := os.Stat(date1); !os.IsNotExist(err) {
 		t.Fatalf("expected empty old date folder %s to be pruned", date1)
 	}
+}
+
+type nopWriteCloser struct {
+	bytes.Buffer
+	closed bool
+}
+
+func (n *nopWriteCloser) Close() error {
+	n.closed = true
+	return nil
+}
+
+func TestWallClockGuardSleepResumeAndMidnight(t *testing.T) {
+	loc := time.Local
+
+	t.Run("overnight_sleep_trips_and_blocks_post_resume_writes", func(t *testing.T) {
+		cur := time.Date(2026, 12, 14, 22, 59, 58, 0, loc)
+		var trips atomic.Int32
+		var gotJump time.Duration
+
+		g := newWallClockGuard(func() time.Time { return cur }, func(jump time.Duration) {
+			trips.Add(1)
+			gotJump = jump
+		})
+		sink := &nopWriteCloser{}
+		gw := &guardWriteCloser{w: sink, guard: g}
+
+		// Normal 2s tick while awake: writes succeed and guard does not trip.
+		cur = cur.Add(2 * time.Second) // 23:00:00
+		if n, err := gw.Write([]byte("pre-sleep")); err != nil || n != len("pre-sleep") {
+			t.Fatalf("pre-sleep write failed: n=%d err=%v", n, err)
+		}
+		if trips.Load() != 0 {
+			t.Fatalf("unexpected trip before sleep")
+		}
+
+		// Simulate sleep from 23:00:00 to 07:00:00 next day.
+		cur = time.Date(2026, 12, 15, 7, 0, 0, 0, loc)
+		if _, err := gw.Write([]byte("post-resume")); !errors.Is(err, errWallClockJump) {
+			t.Fatalf("expected errWallClockJump after sleep, got %v", err)
+		}
+		if sink.String() != "pre-sleep" {
+			t.Fatalf("post-resume bytes leaked into pre-sleep sink: %q", sink.String())
+		}
+		if trips.Load() != 1 || gotJump != 8*time.Hour {
+			t.Fatalf("expected 1 trip with 8h jump, got trips=%d jump=%v", trips.Load(), gotJump)
+		}
+
+		// Subsequent checks/writes remain tripped without re-firing onTrip.
+		if !g.check() {
+			t.Fatalf("expected check() to remain tripped")
+		}
+		if _, err := gw.Write([]byte("more")); !errors.Is(err, errWallClockJump) {
+			t.Fatalf("expected subsequent write to fail with errWallClockJump, got %v", err)
+		}
+		if trips.Load() != 1 {
+			t.Fatalf("onTrip must fire only once, got %d", trips.Load())
+		}
+	})
+
+	t.Run("awake_midnight_tick_does_not_spuriously_trip", func(t *testing.T) {
+		cur := time.Date(2026, 12, 14, 23, 59, 59, 0, loc)
+		var trips atomic.Int32
+		g := newWallClockGuard(func() time.Time { return cur }, func(time.Duration) {
+			trips.Add(1)
+		})
+
+		cur = cur.Add(2 * time.Second) // 00:00:01 next day, normal 2s tick
+		if g.check() {
+			t.Fatalf("normal 2s tick across midnight must not trip")
+		}
+		if trips.Load() != 0 {
+			t.Fatalf("expected 0 trips, got %d", trips.Load())
+		}
+	})
+
+	t.Run("short_sleep_across_midnight_trips", func(t *testing.T) {
+		cur := time.Date(2026, 12, 14, 23, 59, 55, 0, loc)
+		var trips atomic.Int32
+		g := newWallClockGuard(func() time.Time { return cur }, func(time.Duration) {
+			trips.Add(1)
+		})
+
+		cur = cur.Add(10 * time.Second) // 00:00:05 (<15s threshold, but >4s and crossed midnight)
+		if !g.check() {
+			t.Fatalf("expected short sleep across midnight to trip")
+		}
+		if trips.Load() != 1 {
+			t.Fatalf("expected 1 trip, got %d", trips.Load())
+		}
+	})
+
+	t.Run("same_day_sleep_and_backward_jump_trip", func(t *testing.T) {
+		cur := time.Date(2026, 12, 15, 14, 0, 0, 0, loc)
+		g := newWallClockGuard(func() time.Time { return cur }, nil)
+
+		cur = cur.Add(30 * time.Minute)
+		if !g.check() {
+			t.Fatalf("expected 30m same-day sleep to trip")
+		}
+
+		cur2 := time.Date(2026, 12, 15, 14, 0, 0, 0, loc)
+		g2 := newWallClockGuard(func() time.Time { return cur2 }, nil)
+		cur2 = cur2.Add(-10 * time.Second)
+		if !g2.check() {
+			t.Fatalf("expected backward clock jump to trip")
+		}
+	})
 }

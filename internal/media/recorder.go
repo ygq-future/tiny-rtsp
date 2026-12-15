@@ -3,6 +3,7 @@ package media
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,7 +23,72 @@ import (
 	"tiny-rtsp/internal/settings"
 )
 
-const stagingMKVSuffix = ".recording.mkv"
+const (
+	stagingMKVSuffix        = ".recording.mkv"
+	wallClockTickInterval   = 2 * time.Second
+	wallClockSleepThreshold = 15 * time.Second
+)
+
+var errWallClockJump = errors.New("wall-clock jump detected")
+
+type wallClockGuard struct {
+	nowFn   func() time.Time
+	lastNs  atomic.Int64
+	tripped atomic.Bool
+	onTrip  func(jump time.Duration)
+}
+
+func newWallClockGuard(nowFn func() time.Time, onTrip func(jump time.Duration)) *wallClockGuard {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	g := &wallClockGuard{
+		nowFn:  nowFn,
+		onTrip: onTrip,
+	}
+	g.lastNs.Store(nowFn().UnixNano())
+	return g
+}
+
+func (g *wallClockGuard) check() bool {
+	if g.tripped.Load() {
+		return true
+	}
+	now := g.nowFn()
+	nowNs := now.UnixNano()
+	prevNs := g.lastNs.Load()
+	jump := time.Duration(nowNs - prevNs)
+
+	prevDate := time.Unix(0, prevNs).Format("2006-01-02")
+	nowDate := now.Format("2006-01-02")
+
+	// Rotate on sleep/resume (> threshold), backward clock jump, or any multi-second
+	// stall that crossed midnight so post-resume frames never land in yesterday's folder.
+	if jump > wallClockSleepThreshold || jump < -2*time.Second || (nowDate != prevDate && jump > 2*wallClockTickInterval) {
+		if g.tripped.CompareAndSwap(false, true) && g.onTrip != nil {
+			g.onTrip(jump)
+		}
+		return true
+	}
+	g.lastNs.Store(nowNs)
+	return false
+}
+
+type guardWriteCloser struct {
+	w     io.WriteCloser
+	guard *wallClockGuard
+}
+
+func (gw *guardWriteCloser) Write(p []byte) (int, error) {
+	if gw.guard.check() {
+		return 0, errWallClockJump
+	}
+	return gw.w.Write(p)
+}
+
+func (gw *guardWriteCloser) Close() error {
+	return gw.w.Close()
+}
 
 type RecordingFile struct {
 	Name    string
@@ -533,7 +599,7 @@ func (r *RecorderRunner) runLoop(ctx context.Context, done chan struct{}, cfg Re
 		}
 		stderrRing.Reset()
 		r.progressBytes.Store(0)
-		err := r.runOnce(ctx, cfg, stderrRing)
+		rotated, err := r.runOnce(ctx, cfg, stderrRing)
 		if pb := r.progressBytes.Load(); pb > 0 {
 			r.mu.Lock()
 			r.completedBytes += pb
@@ -559,6 +625,10 @@ func (r *RecorderRunner) runLoop(ctx context.Context, done chan struct{}, cfg Re
 			}
 		}
 
+		if rotated {
+			continue
+		}
+
 		// Wait briefly before spawning next segment/session after an ingest drop.
 		timer := time.NewTimer(800 * time.Millisecond)
 		select {
@@ -570,7 +640,7 @@ func (r *RecorderRunner) runLoop(ctx context.Context, done chan struct{}, cfg Re
 	}
 }
 
-func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRing *ringStderr) error {
+func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRing *ringStderr) (bool, error) {
 	sub, unsub := r.hub.SubscribeWithOptions("recorder", SubscribeOptions{
 		QueueSize:    maxRecorderQueue,
 		WaitKeyframe: true,
@@ -579,13 +649,16 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 
 	now := time.Now()
 	if err := os.MkdirAll(DateRecordDir(cfg.OutputDir, cfg.StreamName, now), 0o755); err != nil {
-		return err
+		return false, err
 	}
 	plan := buildRecordPlan(cfg, now)
 	r.mu.Lock()
 	r.singleLivePath = plan.livePath
 	r.singleFinal = plan.finalPath
 	r.mu.Unlock()
+
+	rotateCtx, rotateCancel := context.WithCancel(ctx)
+	defer rotateCancel()
 
 	// Do NOT pass ctx directly to CommandContext so we can gracefully flush stdin on Stop().
 	// WithoutCancel keeps ctx values while preventing premature FFmpeg teardown.
@@ -598,17 +671,17 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return err
+		return false, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return err
+		return false, err
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
-		return err
+		return false, err
 	}
 
 	if r.logger != nil {
@@ -625,26 +698,41 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 		r.consumeProgress(stdout)
 	})
 
-	// Pre-create date folders ahead of midnight for segmented 24/7 recordings.
 	auxStop := make(chan struct{})
 	var auxWG sync.WaitGroup
 	streamDir := StreamRecordDir(cfg.OutputDir, cfg.StreamName)
 	safeName := SanitizeStreamName(cfg.StreamName)
-	if plan.segmented {
-		auxWG.Go(func() {
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-auxStop:
+
+	var rotatedByClock atomic.Bool
+	clockGuard := newWallClockGuard(time.Now, func(jump time.Duration) {
+		rotatedByClock.Store(true)
+		if r.logger != nil {
+			r.logger.Infof("recorder detected wall-clock jump (%s); rotating recording segment", jump.Round(time.Second))
+		}
+		rotateCancel()
+	})
+
+	// Monitor wall clock for sleep/resume jumps and pre-create date folders ahead of midnight.
+	auxWG.Go(func() {
+		ticker := time.NewTicker(wallClockTickInterval)
+		defer ticker.Stop()
+		ticks := 0
+		for {
+			select {
+			case <-auxStop:
+				return
+			case t := <-ticker.C:
+				if clockGuard.check() {
 					return
-				case t := <-ticker.C:
+				}
+				ticks++
+				if plan.segmented && ticks%15 == 0 {
 					_ = os.MkdirAll(DateRecordDir(cfg.OutputDir, cfg.StreamName, t), 0o755)
 					_ = os.MkdirAll(DateRecordDir(cfg.OutputDir, cfg.StreamName, t.Add(3*time.Minute)), 0o755)
 				}
 			}
-		})
-	}
+		}
+	})
 
 	// Periodically finalize completed segmented .recording.mkv files into faststart .mp4.
 	if plan.segmented && cfg.Container == settings.ContainerMP4 {
@@ -688,9 +776,10 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 		})
 	}
 
+	guardedStdin := &guardWriteCloser{w: stdin, guard: clockGuard}
 	pipeDone := make(chan error, 1)
 	go func() {
-		pipeDone <- PipeSubscriberAligned(sub, stdin, true, 3*time.Second, nil)
+		pipeDone <- PipeSubscriberAligned(sub, guardedStdin, true, 3*time.Second, nil)
 	}()
 
 	waitDone := make(chan error, 1)
@@ -704,7 +793,7 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 	case waitErr = <-waitDone:
 		unsub()
 		pipeErr = <-pipeDone
-	case <-ctx.Done():
+	case <-rotateCtx.Done():
 		// Gracefully close stdin via unsub() so FFmpeg flushes moof/trailer before exit.
 		unsub()
 		pipeErr = <-pipeDone
@@ -716,7 +805,7 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 		}
 	}
 	progWG.Wait()
-	if pipeErr != nil && ctx.Err() == nil && r.logger != nil {
+	if pipeErr != nil && !errors.Is(pipeErr, errWallClockJump) && ctx.Err() == nil && r.logger != nil {
 		r.logger.Warnf("recorder pipe stopped: %v", pipeErr)
 	}
 
@@ -739,7 +828,7 @@ func (r *RecorderRunner) runOnce(ctx context.Context, cfg RecordConfig, stderrRi
 	if cfg.MaxRetentionFiles > 0 {
 		_ = PruneOldRecordings(streamDir, cfg.MaxRetentionFiles, "")
 	}
-	return waitErr
+	return rotatedByClock.Load(), waitErr
 }
 
 func (r *RecorderRunner) consumeProgress(stdout io.Reader) {
