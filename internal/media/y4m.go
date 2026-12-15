@@ -21,6 +21,7 @@ type Y4MHeader struct {
 	Width     int
 	Height    int
 	FullRange bool
+	FPS       float64
 }
 
 // ParseY4MHeader parses a single YUV4MPEG2 stream header line (without trailing newline).
@@ -52,6 +53,14 @@ func ParseY4MHeader(line string) (Y4MHeader, error) {
 			}
 			if !strings.HasPrefix(cs, "420") {
 				return Y4MHeader{}, fmt.Errorf("y4m: unsupported chroma %q", cs)
+			}
+		case 'F':
+			if numStr, denStr, ok := strings.Cut(f[1:], ":"); ok {
+				num, err1 := strconv.ParseFloat(numStr, 64)
+				den, err2 := strconv.ParseFloat(denStr, 64)
+				if err1 == nil && err2 == nil && num > 0 && den > 0 {
+					hdr.FPS = num / den
+				}
 			}
 		}
 	}
@@ -120,45 +129,51 @@ func (m *FrameMailbox) ReadY4MStream(r io.Reader, onFrame func(w, h int)) error 
 			return fmt.Errorf("y4m: expected FRAME header, got %q", strings.TrimSpace(frameLine))
 		}
 
-		m.mu.Lock()
-		wIdx := m.writeIdx
-		if cap(m.bufs[wIdx]) < total {
-			m.bufs[wIdx] = make([]byte, total)
-		} else {
-			m.bufs[wIdx] = m.bufs[wIdx][:total]
-		}
-		dst := m.bufs[wIdx]
-		m.mu.Unlock()
-
-		if _, err := io.ReadFull(br, dst); err != nil {
+		if err := m.PushY4MFrame(br, hdr, total); err != nil {
 			return err
 		}
-
-		var notify func()
-		m.mu.Lock()
-		// Ensure writeIdx wasn't invalidated by Release() concurrently?
-		// Only this reader goroutine writes to writeIdx, and Release() only clears slices when stopped,
-		// but guard length just in case Release() ran mid-frame.
-		if len(m.bufs[m.writeIdx]) == total {
-			m.dims[m.writeIdx] = [2]int{hdr.Width, hdr.Height}
-			m.fullRange[m.writeIdx] = hdr.FullRange
-			m.frameBytes = total
-			m.writeIdx, m.readyIdx = m.readyIdx, m.writeIdx
-			m.hasReady = true
-			if !m.postScheduled && m.onNotify != nil {
-				m.postScheduled = true
-				notify = m.onNotify
-			}
-		}
-		m.mu.Unlock()
-
 		if onFrame != nil {
 			onFrame(hdr.Width, hdr.Height)
 		}
-		if notify != nil {
-			notify()
+	}
+}
+
+// PushY4MFrame reads one raw I420 frame payload of length total from r into the
+// triple-buffer mailbox and invokes onNotify once if no UI notification is pending.
+func (m *FrameMailbox) PushY4MFrame(r io.Reader, hdr Y4MHeader, total int) error {
+	m.mu.Lock()
+	wIdx := m.writeIdx
+	if cap(m.bufs[wIdx]) < total {
+		m.bufs[wIdx] = make([]byte, total)
+	} else {
+		m.bufs[wIdx] = m.bufs[wIdx][:total]
+	}
+	dst := m.bufs[wIdx]
+	m.mu.Unlock()
+
+	if _, err := io.ReadFull(r, dst); err != nil {
+		return err
+	}
+
+	var notify func()
+	m.mu.Lock()
+	if len(m.bufs[m.writeIdx]) == total {
+		m.dims[m.writeIdx] = [2]int{hdr.Width, hdr.Height}
+		m.fullRange[m.writeIdx] = hdr.FullRange
+		m.frameBytes = total
+		m.writeIdx, m.readyIdx = m.readyIdx, m.writeIdx
+		m.hasReady = true
+		if !m.postScheduled && m.onNotify != nil {
+			m.postScheduled = true
+			notify = m.onNotify
 		}
 	}
+	m.mu.Unlock()
+
+	if notify != nil {
+		notify()
+	}
+	return nil
 }
 
 // ConsumeDisplay MUST be called on the UI main thread. It swaps the latest ready buffer

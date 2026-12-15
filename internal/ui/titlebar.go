@@ -48,6 +48,13 @@ func renderTitleBar(st *AppState) {
 
 		// Right: Animated toolbar icons + Embedded WindowControls
 		ui.Row().Style(s.Gap(theme.Spacing.XS), s.Align(s.Center), s.Shrink(0)).Children(func() {
+			components.IconButton(icons.Replay, 15, func() string { return st.T(i18n.KeyReplayMode) }, components.ButtonOptions{
+				Variant: components.ButtonTitleBar,
+				Size:    components.ButtonSizeXS,
+				Active:  st.ReplayOpen,
+				Tooltip: func() string { return st.T(i18n.KeyReplayMode) },
+			}).OnClick(st.ToggleReplayMode)
+
 			components.IconButton(icons.Sidebar, 15, func() string { return st.T(i18n.KeyToggleSidebar) }, components.ButtonOptions{
 				Variant:  components.ButtonTitleBar,
 				Size:     components.ButtonSizeXS,

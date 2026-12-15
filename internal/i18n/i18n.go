@@ -130,6 +130,22 @@ const (
 	KeySettingsVersion    Key = "settings_version"
 	KeyRecoveryNotice     Key = "recovery_notice"
 
+	// Day Replay
+	KeyReplayMode         Key = "replay_mode"
+	KeyLiveMode           Key = "live_mode"
+	KeyReplayEmpty        Key = "replay_empty"
+	KeyReplayEmptyHint    Key = "replay_empty_hint"
+	KeyReplaySelectStream Key = "replay_select_stream"
+	KeyReplaySelectDate   Key = "replay_select_date"
+	KeyReplayRefresh      Key = "replay_refresh"
+	KeyReplayPlay         Key = "replay_play"
+	KeyReplayPause        Key = "replay_pause"
+	KeyReplayPrevSeg      Key = "replay_prev_seg"
+	KeyReplayNextSeg      Key = "replay_next_seg"
+	KeyReplaySpeed        Key = "replay_speed"
+	KeyReplayLoading      Key = "replay_loading"
+	KeyReplayEndOfDay     Key = "replay_end_of_day"
+
 	// Tray
 	KeyTrayShowHide Key = "tray_show_hide"
 	KeyTrayQuit     Key = "tray_quit"
@@ -248,6 +264,20 @@ var zh = map[Key]string{
 	KeyActiveEncoder:        "视频编码器",
 	KeySettingsVersion:      "版本",
 	KeyRecoveryNotice:       "已恢复 %d 个异常退出时未保存的录像",
+	KeyReplayMode:           "录像回放",
+	KeyLiveMode:             "返回实时",
+	KeyReplayEmpty:          "暂无可回放录像",
+	KeyReplayEmptyHint:      "完成录制后，录像会按流与日期自动归档，可在此选择日期连续播放",
+	KeyReplaySelectStream:   "通道",
+	KeyReplaySelectDate:     "日期",
+	KeyReplayRefresh:        "刷新日期",
+	KeyReplayPlay:           "播放",
+	KeyReplayPause:          "暂停",
+	KeyReplayPrevSeg:        "上一段",
+	KeyReplayNextSeg:        "下一段",
+	KeyReplaySpeed:          "倍速",
+	KeyReplayLoading:        "正在加载分段时长…",
+	KeyReplayEndOfDay:       "当日录像播放完毕",
 	KeyTrayShowHide:         "显示 / 隐藏主窗口",
 	KeyTrayQuit:             "彻底退出 TinyRTSP",
 }
@@ -365,6 +395,20 @@ var en = map[Key]string{
 	KeyActiveEncoder:        "Video Encoder",
 	KeySettingsVersion:      "Version",
 	KeyRecoveryNotice:       "Recovered %d interrupted recording(s)",
+	KeyReplayMode:           "Day Replay",
+	KeyLiveMode:             "Back to Live",
+	KeyReplayEmpty:          "No recordings available",
+	KeyReplayEmptyHint:      "Completed recordings are grouped by stream and date for continuous playback",
+	KeyReplaySelectStream:   "Stream",
+	KeyReplaySelectDate:     "Date",
+	KeyReplayRefresh:        "Refresh",
+	KeyReplayPlay:           "Play",
+	KeyReplayPause:          "Pause",
+	KeyReplayPrevSeg:        "Previous Segment",
+	KeyReplayNextSeg:        "Next Segment",
+	KeyReplaySpeed:          "Speed",
+	KeyReplayLoading:        "Loading segment durations…",
+	KeyReplayEndOfDay:       "End of day",
 	KeyTrayShowHide:         "Show / Hide Window",
 	KeyTrayQuit:             "Quit TinyRTSP",
 }

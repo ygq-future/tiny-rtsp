@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -250,6 +251,30 @@ type AppState struct {
 	HWEncoder      *ui.Signal[string]
 	LastError      *ui.Signal[string]
 	ClockText      *ui.Signal[string]
+
+	// In-App Day Replay
+	ReplayOpen           *ui.Signal[bool]
+	ReplayBitmap         *ui.Bitmap
+	ReplayHasFrame       *ui.Signal[bool]
+	ReplayStreams        *ui.Signal[[]string]
+	ReplaySelectedStream *ui.Signal[string]
+	ReplayDates          *ui.Signal[[]media.RecordingDay]
+	ReplaySelectedDate   *ui.Signal[string]
+	ReplaySegments       *ui.Signal[[]media.RecordingSegment]
+	ReplaySegIdx         *ui.Signal[int]
+	ReplayPlaying        *ui.Signal[bool]
+	ReplayPaused         *ui.Signal[bool]
+	ReplaySpeed          *ui.Signal[float64]
+	ReplayPos            *ui.Signal[time.Duration]
+	ReplayDuration       *ui.Signal[time.Duration]
+	ReplayResW           *ui.Signal[int]
+	ReplayResH           *ui.Signal[int]
+	ReplayLoading        *ui.Signal[bool]
+	ReplayEndOfDay       *ui.Signal[bool]
+	replayIndex          []media.RecordingDay
+	replayCache          *media.DurationCache
+	replayPlayer         *media.DayPlayer
+	replayProbeCancel    context.CancelFunc
 }
 
 // NewAppState initializes reactive UI signals from initial settings and environment flags.
@@ -327,7 +352,27 @@ func NewAppState(cfg settings.Settings, version string, ffmpegReady bool, hooks 
 		HWEncoder:            ui.NewSignal("libx264"),
 		LastError:            ui.NewSignal(""),
 		ClockText:            ui.NewSignal(FormatTimestampNow()),
+		ReplayOpen:           ui.NewSignal(false),
+		ReplayBitmap:         newBlankBitmap(),
+		ReplayHasFrame:       ui.NewSignal(false),
+		ReplayStreams:        ui.NewSignalFunc([]string(nil), slices.Equal),
+		ReplaySelectedStream: ui.NewSignal(""),
+		ReplayDates:          ui.NewSignalFunc([]media.RecordingDay(nil), nil),
+		ReplaySelectedDate:   ui.NewSignal(""),
+		ReplaySegments:       ui.NewSignalFunc([]media.RecordingSegment(nil), nil),
+		ReplaySegIdx:         ui.NewSignal(0),
+		ReplayPlaying:        ui.NewSignal(false),
+		ReplayPaused:         ui.NewSignal(false),
+		ReplaySpeed:          ui.NewSignal(1.0),
+		ReplayPos:            ui.NewSignal(time.Duration(0)),
+		ReplayDuration:       ui.NewSignal(time.Duration(0)),
+		ReplayResW:           ui.NewSignal(0),
+		ReplayResH:           ui.NewSignal(0),
+		ReplayLoading:        ui.NewSignal(false),
+		ReplayEndOfDay:       ui.NewSignal(false),
+		replayCache:          media.NewDurationCache(),
 	}
+	st.initReplayPlayer()
 	return st
 }
 

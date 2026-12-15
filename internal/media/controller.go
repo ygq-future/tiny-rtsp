@@ -116,7 +116,15 @@ func NewStreamController(
 		go sc.probeCapsBackground()
 	}
 	go sc.runTelemetryLoop()
+
 	return sc
+}
+
+// Binaries returns a snapshot of the discovered FFmpeg/FFprobe paths and readiness.
+func (sc *StreamController) Binaries() Binaries {
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+	return sc.binaries
 }
 
 func (sc *StreamController) SetBackgroundGrace(d time.Duration) {

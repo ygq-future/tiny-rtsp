@@ -16,9 +16,13 @@ import (
 
 func renderStageArea(st *AppState) {
 	ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Overflow(s.Clip)).Children(func() {
-		renderControlStrip(st)
-		renderLivePreviewStage(st)
-		renderTransportDeck(st)
+		ui.Show(st.ReplayOpen, func() {
+			renderReplayStage(st)
+		}, func() {
+			renderControlStrip(st)
+			renderLivePreviewStage(st)
+			renderTransportDeck(st)
+		})
 	})
 }
 

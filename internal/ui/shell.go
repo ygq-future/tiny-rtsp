@@ -68,6 +68,10 @@ func ShellView(st *AppState) func() {
 
 		// Keyboard shortcuts (ignored automatically when a TextInput has focus).
 		ui.Shortcut(0, ui.KeySpace, func() {
+			if st.ReplayOpen.Peek() {
+				st.ReplayTogglePlayPause()
+				return
+			}
 			if st.Connected.Peek() {
 				st.TogglePreviewPause()
 			}

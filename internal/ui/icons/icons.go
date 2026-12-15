@@ -39,4 +39,12 @@ var (
 	Close = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>`))
 
 	ChevronDown = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>`))
+
+	Replay = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9L2.5 5.7"/><path d="M2.5 2.7v3h3"/><path d="M8 5.2v3l2 1.2"/></svg>`))
+
+	SkipPrev = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3.5" width="1.8" height="9" rx=".6"/><path d="M12.5 3.6a.6.6 0 0 0-.9-.5L5.8 7.5a.6.6 0 0 0 0 1l5.8 4.4a.6.6 0 0 0 .9-.5V3.6z"/></svg>`))
+
+	SkipNext = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><rect x="11.2" y="3.5" width="1.8" height="9" rx=".6"/><path d="M3.5 3.6a.6.6 0 0 1 .9-.5l5.8 4.4a.6.6 0 0 1 0 1l-5.8 4.4a.6.6 0 0 1-.9-.5V3.6z"/></svg>`))
+
+	Refresh = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9l1.6 1.6"/><path d="M13.5 2.7v3h-3"/></svg>`))
 )
